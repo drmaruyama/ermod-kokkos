@@ -17,6 +17,9 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * CPU (Kokkos Serial): the reciprocal-space energies with the
     solvent molecules are worked out for several solute configurations
     (insertions) side by side. The values are the same.
+    * The self-energy and Green-function steps of the reciprocal-space
+    part no longer work out three grid indices per grid point. The
+    values are the same.
     * Environment variable ERMOD_DEBUG: prints the terms of the
     self-energy of every insertion.
 * Build System:

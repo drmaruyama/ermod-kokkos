@@ -290,9 +290,6 @@ ermod::real_t ermod_recpcal_solute_grid(
   // the grid of this slot only
   real_t* const grid_p = cnvslt_p + ngrid * (cnt - 1);
   const ResidentView<real_t***> grid(grid_p, ms1, ms2, ms3);
-  const ResidentView<const real_t***> engfac(engfac_p, cc, ms2, ms3);
-  const ResidentView<complex_t***> rcpslt(static_cast<complex_t*>(rcpslt_p),
-                                          cc, ms2, ms3);
 
   // ---- the solute's spline data: host -> device
   SoluteScratch& scratch = solute_scratch();
@@ -343,32 +340,52 @@ ermod::real_t ermod_recpcal_solute_grid(
   // engfac |rcpslt|^2. Only half of the grid is stored; by symmetry
   // every stored plane counts in full, except the first one (and the
   // last one when ms1 is even), which count half.
+  //
+  // Both arrays are taken as they lie in memory, element idx being
+  // (i, j, k) with idx = i + cc * (j + ms2 * k): finding i, j and k
+  // from idx would cost more than the work on the element.
   const bool ms1_even = (ms1 % 2 == 0);
   const int nhalf = cc * ms2 * ms3;
+  const ResidentView<const real_t*> engfac_flat(engfac_p, nhalf);
+  const ResidentView<complex_t*> rcpslt_flat(static_cast<complex_t*>(rcpslt_p), nhalf);
   real_t self_energy = 0;
-  Kokkos::parallel_reduce(
-      "ermod::recpcal::self_energy",
-      Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
-      KOKKOS_LAMBDA(const int idx, real_t& sum) {
-        const int i = idx % cc;
-        const int j = (idx / cc) % ms2;
-        const int k = idx / (cc * ms2);
-        const complex_t z = rcpslt(i, j, k);
-        const real_t e = engfac(i, j, k) * (z.real() * z.real() + z.imag() * z.imag());
-        sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
-      },
-      self_energy);
+#if defined(KOKKOS_ENABLE_SERIAL)
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) {
+    // one thread on the host: the same terms in the same order as the
+    // kernel below, row by row
+    const real_t* const fac = engfac_p;
+    complex_t* const rcp = static_cast<complex_t*>(rcpslt_p);
+    const int nrow = ms2 * ms3;
+    for (int row = 0; row < nrow; ++row) {
+      const std::size_t at = static_cast<std::size_t>(row) * cc;
+      for (int i = 0; i < cc; ++i) {
+        const complex_t z = rcp[at + i];
+        const real_t e = fac[at + i] * (z.real() * z.real() + z.imag() * z.imag());
+        self_energy += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
+      }
+    }
+    // ---- 4. Green's function
+    for (int idx = 0; idx < nhalf; ++idx) rcp[idx] = fac[idx] * rcp[idx];
+  } else
+#endif
+  {
+    Kokkos::parallel_reduce(
+        "ermod::recpcal::self_energy",
+        Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
+        KOKKOS_LAMBDA(const int idx, real_t& sum) {
+          const int i = idx % cc;
+          const complex_t z = rcpslt_flat(idx);
+          const real_t e = engfac_flat(idx) * (z.real() * z.real() + z.imag() * z.imag());
+          sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
+        },
+        self_energy);
 
-  // ---- 4. Green's function
-  Kokkos::parallel_for(
-      "ermod::recpcal::greens_function",
-      Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
-      KOKKOS_LAMBDA(const int idx) {
-        const int i = idx % cc;
-        const int j = (idx / cc) % ms2;
-        const int k = idx / (cc * ms2);
-        rcpslt(i, j, k) = engfac(i, j, k) * rcpslt(i, j, k);
-      });
+    // ---- 4. Green's function
+    Kokkos::parallel_for(
+        "ermod::recpcal::greens_function",
+        Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
+        KOKKOS_LAMBDA(const int idx) { rcpslt_flat(idx) = engfac_flat(idx) * rcpslt_flat(idx); });
+  }
 
   // ---- 5. back to real space
   ermod_fft_c2r(plan_c2r, rcpslt_p, grid_p);
