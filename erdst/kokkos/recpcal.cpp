@@ -39,9 +39,13 @@
 
 #include "ermod_kokkos.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -60,6 +64,93 @@ struct GridSize {
   int ms1, ms2, ms3;  // grid points along the three axes
 };
 
+#if defined(KOKKOS_ENABLE_SERIAL)
+// gather_energy for a single thread on the host (Kokkos Serial).
+//
+// One sum over the grid points of a solvent molecule cannot be done
+// faster on one core: every term waits for the one before it. The sums
+// of different slots do not wait for each other, though. So the slots
+// are taken "width" at a time, their grids woven into one array,
+//   woven(b, rc1, rc2, rc3) = cnvslt(rc1, rc2, rc3, first slot + b),
+// and every grid point of a solvent molecule is added to the sums of
+// all the slots of the block at once; these are neighbours in memory.
+// The spline weights and grid indices of the molecule are then also
+// worked out once per block and not once per slot.
+//
+// Every sum has the terms, and the order, of the kernel below, so the
+// energies are the same to the last bit.
+void gather_energy_serial(const GridSize& g, const int maxdst, const int slvmax, const int* sltlist,
+                          const int* tagpt, const int* mol_begin_index, const int* numsite,
+                          const int* slvtag, const real_t* charge, const real_t* splslv,
+                          const int* grdslv, const real_t* cnvslt, real_t* uvengy) {
+  const bool use_lists = (tagpt != nullptr);
+  const int splodr = g.splodr, ms1 = g.ms1, ms2 = g.ms2, ms3 = g.ms3;
+  const std::size_t ngrid = static_cast<std::size_t>(ms1) * ms2 * ms3;
+
+  // slots per block: as many as stay in the cache with their grids
+  constexpr int max_width = 16;
+  constexpr std::size_t cache_bytes = std::size_t(24) << 20;
+  int width = max_width;
+  while (width > 1 && ngrid * width * sizeof(real_t) > cache_bytes) width /= 2;
+  width = std::min(width, maxdst);
+
+  static std::vector<real_t> woven_store;  // kept between calls
+  if (width > 1 && woven_store.size() < ngrid * width) woven_store.resize(ngrid * width);
+
+  for (int first = 0; first < maxdst; first += width) {
+    const int nslot = std::min(width, maxdst - first);
+    const real_t* const block = cnvslt + ngrid * first;
+    const real_t* woven = block;  // a single slot: its grid as it is
+    if (width > 1) {
+      real_t* const w = woven_store.data();
+      for (std::size_t q = 0; q < ngrid; ++q) {
+        real_t* const dst = w + q * width;
+        for (int b = 0; b < nslot; ++b) dst[b] = block[q + ngrid * b];
+        for (int b = nslot; b < width; ++b) dst[b] = 0;
+      }
+      woven = w;
+    }
+
+    for (int k = 0; k < slvmax; ++k) {
+      const int i = use_lists ? tagpt[k] : k + 1;
+      const int svi = slvtag[i - 1];  // validated by the caller
+      const int stmax = numsite[i - 1];
+      const int ati0 = mol_begin_index[i - 1] - 1;
+
+      real_t pairep[max_width];
+      for (int b = 0; b < width; ++b) pairep[b] = 0;
+      for (int sid = 0; sid < stmax; ++sid) {
+        const std::size_t ptrnk = static_cast<std::size_t>(svi - 1 + sid);
+        const real_t* const spl = splslv + static_cast<std::size_t>(splodr) * 3 * ptrnk;
+        const int* const grd = grdslv + 3 * ptrnk;
+        const real_t chr = charge[ati0 + sid];
+        for (int cg3 = 0; cg3 < splodr; ++cg3) {
+          const real_t fac1 = chr * spl[cg3 + 2 * splodr];
+          const int rc3 = wrap(grd[2] - cg3, ms3);
+          for (int cg2 = 0; cg2 < splodr; ++cg2) {
+            const real_t fac2 = fac1 * spl[cg2 + splodr];
+            const int rc2 = wrap(grd[1] - cg2, ms2);
+            const std::size_t row = static_cast<std::size_t>(ms1) * (rc2 + static_cast<std::size_t>(ms2) * rc3);
+            for (int cg1 = 0; cg1 < splodr; ++cg1) {
+              const real_t fac3 = fac2 * spl[cg1];
+              const int rc1 = wrap(grd[0] - cg1, ms1);
+              const real_t* const pot = woven + (row + rc1) * width;
+              for (int b = 0; b < width; ++b) pairep[b] = pairep[b] + fac3 * pot[b];
+            }
+          }
+        }
+      }
+      for (int b = 0; b < nslot; ++b) {
+        const int cnt = first + b;
+        if (use_lists && i == sltlist[cnt]) continue;
+        real_t& uv = uvengy[k + static_cast<std::size_t>(slvmax) * cnt];
+        uv = uv + pairep[b];
+      }
+    }
+  }
+}
+#endif
+
 // Energy of the solvent sites in the potential grids; one thread per
 // (slot, solvent molecule), each the only writer of its uvengy element.
 //   tagpt given     : solvent molecule tagpt(k), skipped when it is the
@@ -77,6 +168,15 @@ void gather_energy(const char* label, const GridSize& g, const int maxdst,
   if (static_cast<std::int64_t>(maxdst) * slvmax >
       std::numeric_limits<int>::max())
     Kokkos::abort("ermod recpcal: too many solute-solvent pairs for one kernel");
+
+#if defined(KOKKOS_ENABLE_SERIAL)
+  // one thread on the host: the arrays are ordinary memory
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) {
+    gather_energy_serial(g, maxdst, slvmax, sltlist_p, tagpt_p, mol_begin_index_p, numsite_p, slvtag_p,
+                         charge_p, splslv_p, grdslv_p, cnvslt_p, uvengy_p);
+    return;
+  }
+#endif
 
   const bool use_lists = (tagpt_p != nullptr);
   const int splodr = g.splodr, ms1 = g.ms1, ms2 = g.ms2, ms3 = g.ms3;

@@ -14,6 +14,9 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * The correlation matrix (corref, corsln) takes the solute
     configurations of a frame in one step on the device instead of one
     step per configuration. The values are the same.
+    * CPU (Kokkos Serial): the reciprocal-space energies with the
+    solvent molecules are worked out for several solute configurations
+    (insertions) side by side. The values are the same.
     * Environment variable ERMOD_DEBUG: prints the terms of the
     self-energy of every insertion.
 * Build System:
