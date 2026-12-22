@@ -58,6 +58,7 @@ void ermod_kokkos_finalize() {
     ermod::reciprocal_release();
     ermod::realspace_release();
     ermod::recpcal_release();
+    ermod::engproc_release();
     ermod::fft_destroy_all();
     ermod::device_data_release();
     Kokkos::finalize();

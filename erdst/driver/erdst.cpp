@@ -66,7 +66,8 @@ void ermod_uvengy_clear(int slvmax, int maxdst, real_t* uvengy);
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
-void ermod_ecorr_update(int ermax, double engnmfc, const int* insdst, double* ecorr);
+void ermod_ecorr_update(int ermax, int nconf, const double* weight, const int* first, const int* bin,
+                        const int* count, double* ecorr);
 void ermod_residual_ene_soln(int maxdst, int slvmax, int nummol, real_t screen, real_t volume, const int* sltlist,
                              const int* tagpt, const real_t* mol_charge, real_t* uvengy);
 void ermod_residual_ene_refs(int tagslt, int maxdst, int slvmax, int nummol, real_t screen, real_t volume,
@@ -164,6 +165,7 @@ void warning(const char* code) {
 class Stopwatch {
  public:
   enum Phase {
+    startup,     // Kokkos: start of the device, test kernel
     setup,       // settings, system, energy coordinate, reference structure
     read,        // configurations: reading and dealing out to the processes
     insertion,   // placing the solute (and reading its structures)
@@ -175,12 +177,14 @@ class Stopwatch {
     self,        // self-energy of the solute
     copy,        // energies from the device to the host
     accumulate,  // into the histograms
+    correlation, // into the correlation matrix
     output,      // sums over the processes, averages, files
     other,
     nphase
   };
   static const char* name(const int phase) {
     static const char* const names[nphase] = {
+        "start of Kokkos",
         "set-up",
         "reading the configurations",
         "insertion of the solute",
@@ -192,6 +196,7 @@ class Stopwatch {
         "self-energy of the solute",
         "energies to the host",
         "accumulation",
+        "correlation matrix",
         "averages and output",
         "other"};
     return names[phase];
@@ -310,6 +315,12 @@ class Erdst {
 
   // histograms and sums
   std::vector<int> insdst_;
+  // correlation matrix: the occupied bins of the solute configurations
+  // of the frame, added to ecorr in one go (ermod_ecorr_update)
+  std::vector<double> corr_weight_;
+  std::vector<int> corr_first_, corr_bin_, corr_count_;
+  void correlation_clear();
+  void correlation_flush();
   std::vector<double> edens_, eself_, ecorr_, avediv_;
   std::vector<real_t> slnuv_, aveuv_, minuv_, maxuv_;
   Totals totals_{0, 0, 0, 0, 0};
@@ -657,7 +668,6 @@ void Erdst::engconst(const int stnum) {
     insdst_.assign(m_.ermax, 0);
     dev_create(tagpt_);
     dev_create(uvengy_);
-    dev_create(insdst_);
     frame_arrays_ready_ = true;
   }
   for (int k = 0; k < slvmax_; ++k) tagpt_[k] = tplst[k];
@@ -704,6 +714,7 @@ void Erdst::engconst(const int stnum) {
       watch_.to(Stopwatch::copy);
       dev_to_host(uvengy_);
       watch_.to(Stopwatch::accumulate);
+      correlation_clear();
       for (int cnt = 1; cnt <= maxdst_; ++cnt) {
         if (skipcond_[cnt - 1]) continue;
         // the solute molecule whose energies are added: it is the one
@@ -716,8 +727,11 @@ void Erdst::engconst(const int stnum) {
       watch_.to(Stopwatch::copy);
       dev_to_host(uvengy_);
       watch_.to(Stopwatch::accumulate);
+      correlation_clear();
       for (int cnt = 1; cnt <= maxdst_; ++cnt) update_histogram(cnt);
     }
+    watch_.to(Stopwatch::correlation);
+    correlation_flush();
     watch_.to(Stopwatch::output);
 
     if (soln()) {
@@ -921,10 +935,33 @@ void Erdst::update_histogram(const int cnt) {
   }
 
   if (p_.corrcal == YES) {
-    // ecorr(iduvp, iduv) += engnmfc * insdst(iduv) * insdst(iduvp)
-    dev_to_device(insdst_);
-    ermod_ecorr_update(m_.ermax, engnmfc, dev(insdst_), dev(ecorr_));
+    // ecorr(iduvp, iduv) += engnmfc * insdst(iduv) * insdst(iduvp),
+    // done for the whole frame in correlation_flush
+    for (int iduv = 0; iduv < m_.ermax; ++iduv) {
+      if (insdst_[iduv] == 0) continue;
+      corr_bin_.push_back(iduv);
+      corr_count_.push_back(insdst_[iduv]);
+    }
+    if (corr_bin_.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) halt("eng_bug");
+    corr_weight_.push_back(engnmfc);
+    corr_first_.push_back(static_cast<int>(corr_bin_.size()));
   }
+}
+
+// The solute configurations of the frame start anew.
+void Erdst::correlation_clear() {
+  corr_weight_.clear();
+  corr_bin_.clear();
+  corr_count_.clear();
+  corr_first_.assign(1, 0);
+}
+
+// The solute configurations of the frame into the correlation matrix.
+void Erdst::correlation_flush() {
+  if (p_.corrcal != YES || corr_weight_.empty()) return;
+  ermod_ecorr_update(m_.ermax, static_cast<int>(corr_weight_.size()), corr_weight_.data(), corr_first_.data(),
+                     corr_bin_.data(), corr_count_.data(), dev(ecorr_));
+  correlation_clear();
 }
 
 // --------------------------------------------- insertion of the solute
@@ -1036,6 +1073,7 @@ void Erdst::run() {
 
   // Kokkos: with several processes on one node, each takes the GPU
   // numbered by its rank within the node
+  watch_.to(Stopwatch::startup);
   ermod_kokkos_initialize(par::local_rank(), myrank_ == 0 ? 1 : 0);
   if (ermod_kokkos_real_size() != static_cast<int>(sizeof(real_t))) {
     std::printf(" Kokkos: the parts of the program were built with different precision\n");
@@ -1045,6 +1083,7 @@ void Erdst::run() {
     std::printf(ierr == 2 ? " Kokkos: failed to start\n" : " Kokkos: the test kernel returned a wrong result\n");
     stop("failed @ kokkos_start");
   }
+  watch_.to(Stopwatch::other);
 
   if (myrank_ == 0) {
     std::printf(" ERmod %s, Copyright (C) 2000- ERmod-Kokkos authors \n", ERMOD_VERSION);

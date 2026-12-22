@@ -62,6 +62,10 @@ void fft_destroy_all();
 void recpcal_release();
 void reciprocal_release();
 
+// Release the device scratch arrays of the correlation histogram
+// (engproc.cpp). Called before Kokkos is finalized.
+void engproc_release();
+
 // Release the real-space object with its coordinates (realspace.cpp).
 // Called before Kokkos is finalized.
 void realspace_release();

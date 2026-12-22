@@ -37,7 +37,8 @@ void ermod_uvengy_clear(int slvmax, int maxdst, R* uvengy);
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
-void ermod_ecorr_update(int ermax, double engnmfc, const int* insdst, double* ecorr);
+void ermod_ecorr_update(int ermax, int nconf, const double* weight, const int* first, const int* bin,
+                        const int* count, double* ecorr);
 void ermod_residual_ene_soln(int maxdst, int slvmax, int nummol, R screen, R volume, const int* sltlist,
                              const int* tagpt, const R* mol_charge, R* uvengy);
 void ermod_residual_ene_refs(int tagslt, int maxdst, int slvmax, int nummol, R screen, R volume,
@@ -86,29 +87,48 @@ int main(int argc, char** argv) {
     const int ermax = 37;
     std::vector<double> ecorr(ermax * ermax);
     for (auto& v : ecorr) v = U(rng);
-    std::vector<int> insdst(ermax, 0);
-    for (int q = 0; q < ermax; q += 3) insdst[q] = int(U(rng) * 40);  // most bins empty, as in practice
-    const double engnmfc = 0.731, factor = 1.37, divisor = 5.3;
+    const double factor = 1.37, divisor = 5.3;
 
     std::vector<double> want = ecorr;
     auto d_ecorr = to_device("ecorr", ecorr);
-    auto d_insdst = to_device("insdst", insdst);
 
     ermod_ecorr_multiply(ermax, factor, d_ecorr.data());
     for (auto& v : want) v = v * factor;
     check("ecorr_multiply", to_host(d_ecorr), want);
 
-    ermod_ecorr_update(ermax, engnmfc, d_insdst.data(), d_ecorr.data());
-    for (int iduv = 0; iduv < ermax; ++iduv) {
-      const int k = insdst[iduv];
-      if (k == 0) continue;
-      for (int iduvp = 0; iduvp < ermax; ++iduvp) {
-        const int q = insdst[iduvp];
-        if (q == 0) continue;
-        want[iduvp + ermax * iduv] = want[iduvp + ermax * iduv] + engnmfc * double(float(k)) * double(float(q));
+    // several solute configurations, twice (the lists on the device
+    // are used again): most bins empty, as in practice; the bins of
+    // the configurations overlap; one configuration occupies no bin
+    for (int round = 0; round < 2; ++round) {
+      const int nconf = (round == 0) ? 6 : 9;
+      std::vector<double> weight(nconf);
+      std::vector<int> first(1, 0), bin, count;
+      for (int c = 0; c < nconf; ++c) {
+        weight[c] = 0.1 + U(rng);
+        std::vector<int> insdst(ermax, 0);
+        if (c != 2)
+          for (int q = c % 3; q < ermax; q += 2 + c % 4) insdst[q] = int(U(rng) * 40);
+        for (int q = 0; q < ermax; ++q)
+          if (insdst[q] != 0) {
+            bin.push_back(q);
+            count.push_back(insdst[q]);
+          }
+        first.push_back(static_cast<int>(bin.size()));
+        // one configuration after the other, as the program did before
+        for (int iduv = 0; iduv < ermax; ++iduv) {
+          const int k = insdst[iduv];
+          if (k == 0) continue;
+          for (int iduvp = 0; iduvp < ermax; ++iduvp) {
+            const int q = insdst[iduvp];
+            if (q == 0) continue;
+            want[iduvp + ermax * iduv] =
+                want[iduvp + ermax * iduv] + weight[c] * double(float(k)) * double(float(q));
+          }
+        }
       }
+      ermod_ecorr_update(ermax, nconf, weight.data(), first.data(), bin.data(), count.data(), d_ecorr.data());
+      check(round == 0 ? "ecorr_update" : "ecorr_update, again", to_host(d_ecorr), want);
     }
-    check("ecorr_update", to_host(d_ecorr), want);
 
     ermod_ecorr_divide(ermax, divisor, d_ecorr.data());
     for (auto& v : want) v = v / divisor;
@@ -164,6 +184,7 @@ int main(int argc, char** argv) {
       for (int q = 0; q < slvmax * maxdst; ++q) uv_want[q] = R(0);
       check("uvengy_clear", to_host(d_uv), uv_want);
     }
+    ermod::engproc_release();  // the lists of ecorr_update on the device
   }
   Kokkos::finalize();
   std::printf(nfail ? "FAILED (%d)\n" : "ALL OK\n", nfail);
