@@ -170,7 +170,8 @@ class Stopwatch {
     region,      // is the solute inside the region of the analysis?
     real,        // real space: coordinates in the normal system, pair energies
     recp_grid,   // reciprocal space: Green function, charge grid of the solvent
-    recp,        // reciprocal space: charge grid of the solute, energies
+    recp_solute, // reciprocal space: potential of every solute copy (charge grid, FFT, Green function, FFT)
+    recp,        // reciprocal space: energies with the solvent molecules (interpolation of that potential)
     self,        // self-energy of the solute
     copy,        // energies from the device to the host
     accumulate,  // into the histograms
@@ -186,6 +187,7 @@ class Stopwatch {
         "region of the solute",
         "real space",
         "reciprocal space: solvent grid",
+        "reciprocal space: solute grids",
         "reciprocal space: energies",
         "self-energy of the solute",
         "energies to the host",
@@ -761,9 +763,10 @@ void Erdst::get_uv_energy_soln() {
                            dev(tagpt_), dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
                            dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
     if (do_recp) {
-      watch_.to(Stopwatch::recp);
+      watch_.to(Stopwatch::recp_solute);
       ermod_recp_prepare_solute_soln(maxdst_, m_.sltlist.data(), t_.numsite.data(), t_.mol_begin_index.data(),
                                      sitepos_.data(), invcl_, t_.numatm, dev(t_.mol_begin_index), dev(t_.charge));
+      watch_.to(Stopwatch::recp);
       if (ermod_recp_energy_soln(maxdst_, slvmax_, t_.numatm, tagpt_.data(), dev(m_.sltlist), dev(tagpt_),
                                  dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.charge), dev(uvengy_)) != 0)
         halt("rcp_cns");
@@ -831,9 +834,10 @@ void Erdst::get_uv_energy_refs(const int stnum) {
                            dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
                            dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
     if (do_recp) {
-      watch_.to(Stopwatch::recp);
+      watch_.to(Stopwatch::recp_solute);
       ermod_recp_prepare_solute_refs(tagslt_, maxdst_, t_.numsite.data(), t_.mol_begin_index.data(), sitepos_.data(),
                                      invcl_, t_.numatm, dev(t_.mol_begin_index), dev(t_.charge));
+      watch_.to(Stopwatch::recp);
       if (t_.sluvid[tagslt_ - 1] == 0) stop("");
       if (ermod_recp_energy_refs(maxdst_, slvmax_, t_.numatm, dev(t_.mol_begin_index), dev(t_.numsite),
                                  dev(t_.charge), dev(uvengy_)) != 0)
