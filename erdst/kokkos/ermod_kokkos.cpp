@@ -57,6 +57,7 @@ void ermod_kokkos_finalize() {
   if (Kokkos::is_initialized() && !Kokkos::is_finalized()) {
     ermod::reciprocal_release();
     ermod::realspace_release();
+    ermod::realcal_release();
     ermod::recpcal_release();
     ermod::engproc_release();
     ermod::fft_destroy_all();

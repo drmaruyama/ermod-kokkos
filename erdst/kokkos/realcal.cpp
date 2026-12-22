@@ -39,11 +39,177 @@
 
 #include <cstdint>
 #include <limits>
+#include <string>
 
 namespace {
 
 using ermod::real_t;
 using ermod::ResidentView;
+
+// ---------------------------------------------------------------------
+// Molecules too far apart to interact
+//
+// Most solvent molecules are farther from the solute than the cutoffs,
+// and every pair of their sites then gives exactly zero. Whether that
+// is so is decided for the two molecules as a whole, before any pair
+// of sites is looked at:
+//
+//   each molecule gets a sphere that holds all its sites (if the
+//   molecule lies across the edge of the cell, the sphere is that of
+//   the molecule made whole again);
+//   if the shortest distance between the centres, over all periodic
+//   images, exceeds the two radii plus the longest cutoff, no pair of
+//   sites can be within a cutoff.
+//
+// The test only ever errs on the side of doing the pair loops: the
+// distance the pair energy works with is the length of some image of
+// the pair, hence not below the shortest one, and that is not below
+// the shortest distance of the centres less the two radii. So the
+// energies are the same with and without the test, to the last bit.
+
+// 1: test on (default); 0: off; 2: on, and count the pairs of
+// molecules left out. 0 and 2 are for the tests.
+int& pretest_mode() {
+  static int mode = 1;
+  return mode;
+}
+std::int64_t& pretest_skipped() {
+  static std::int64_t n = 0;
+  return n;
+}
+
+// Spheres of the molecules of one call: centre (rows 0-2) and radius
+// (row 3). Kept between calls; they only grow.
+struct Spheres {
+  ermod::DeviceView<real_t**> solute, solvent;
+  static void grow(ermod::DeviceView<real_t**>& v, const char* name, const std::size_t n) {
+    if (v.extent(1) >= n) return;
+    v = ermod::DeviceView<real_t**>();
+    v = ermod::DeviceView<real_t**>(Kokkos::view_alloc(std::string(name), Kokkos::WithoutInitializing), 4,
+                                    n + n / 2);
+  }
+};
+Spheres& spheres() {
+  static Spheres s;
+  return s;
+}
+
+// (x1, x2, x3) to one of its periodic images close to the origin
+KOKKOS_INLINE_FUNCTION void nearby_image(const ermod::PairParams& p, real_t& x1, real_t& x2, real_t& x3) {
+  if (p.periodic == 0) return;
+  if (p.is_cuboid != 0) {
+    const real_t l1 = p.half_cell[0] + p.half_cell[0];
+    const real_t l2 = p.half_cell[1] + p.half_cell[1];
+    const real_t l3 = p.half_cell[2] + p.half_cell[2];
+    x1 = x1 - l1 * Kokkos::round(x1 / l1);
+    x2 = x2 - l2 * Kokkos::round(x2 / l2);
+    x3 = x3 - l3 * Kokkos::round(x3 / l3);
+  } else {
+    real_t sh = Kokkos::round(x3 * p.invcell_normal[2]);
+    x1 = x1 - p.cell_normal[6] * sh;
+    x2 = x2 - p.cell_normal[7] * sh;
+    x3 = x3 - p.cell_normal[8] * sh;
+    sh = Kokkos::round(x2 * p.invcell_normal[1]);
+    x1 = x1 - p.cell_normal[3] * sh;
+    x2 = x2 - p.cell_normal[4] * sh;
+    x3 = x3 - p.cell_normal[5] * sh;
+    sh = Kokkos::round(x1 * p.invcell_normal[0]);
+    x1 = x1 - p.cell_normal[0] * sh;
+    x2 = x2 - p.cell_normal[1] * sh;
+    x3 = x3 - p.cell_normal[2] * sh;
+  }
+}
+
+// A lower bound of the squared length of the shortest periodic image
+// of (x1, x2, x3).
+KOKKOS_INLINE_FUNCTION real_t shortest_image_bound2(const ermod::PairParams& p, real_t x1, real_t x2,
+                                                    real_t x3) {
+  if (p.periodic == 0 || p.is_cuboid != 0) {
+    // rectangular cell: the nearest image along every axis is the
+    // shortest image
+    nearby_image(p, x1, x2, x3);
+    return x1 * x1 + x2 * x2 + x3 * x3;
+  }
+  // Cell vectors a = (a1, 0, 0), b = (b1, b2, 0), c = (c1, c2, c3); an
+  // image is x - n1 a - n2 b - n3 c. Its third component depends on n3
+  // only and its second on n2 and n3 only. So n3 is tried within one
+  // of the nearest value -- any other leaves a third component of at
+  // least 1.5 |c3| -- and for each n3 likewise n2, with 1.5 |b2|; n1
+  // is then the nearest value.
+  if (p.cell_normal[1] != 0 || p.cell_normal[2] != 0 || p.cell_normal[5] != 0) return 0;  // not that shape
+  const real_t a1 = p.cell_normal[0];
+  const real_t b1 = p.cell_normal[3], b2 = p.cell_normal[4];
+  const real_t c1 = p.cell_normal[6], c2 = p.cell_normal[7], c3 = p.cell_normal[8];
+  const real_t far = real_t(1.5);
+  real_t best = (far * c3) * (far * c3);
+  const real_t other = (far * b2) * (far * b2);
+  if (other < best) best = other;
+  const real_t t3 = Kokkos::round(x3 * p.invcell_normal[2]);
+  for (int d3 = -1; d3 <= 1; ++d3) {
+    const real_t n3 = t3 + static_cast<real_t>(d3);
+    const real_t y1 = x1 - c1 * n3, y2 = x2 - c2 * n3, y3 = x3 - c3 * n3;
+    const real_t t2 = Kokkos::round(y2 * p.invcell_normal[1]);
+    for (int d2 = -1; d2 <= 1; ++d2) {
+      const real_t n2 = t2 + static_cast<real_t>(d2);
+      real_t z1 = y1 - b1 * n2;
+      const real_t z2 = y2 - b2 * n2;
+      z1 = z1 - a1 * Kokkos::round(z1 * p.invcell_normal[0]);
+      const real_t len2 = z1 * z1 + z2 * z2 + y3 * y3;
+      if (len2 < best) best = len2;
+    }
+  }
+  return best;
+}
+
+// Sphere of the molecule whose n sites start at column "first" of
+// sitepos. The sites are taken relative to the first one, each at an
+// image close to it, which makes a molecule lying across the edge of
+// the cell whole.
+template <class Positions, class Sphere>
+KOKKOS_INLINE_FUNCTION void molecule_sphere(const ermod::PairParams& p, const Positions& sitepos,
+                                            const int first, const int n, const Sphere& sphere,
+                                            const int column) {
+  if (n <= 0) {
+    for (int d = 0; d < 4; ++d) sphere(d, column) = 0;
+    return;
+  }
+  const real_t o1 = sitepos(0, first), o2 = sitepos(1, first), o3 = sitepos(2, first);
+  real_t m1 = 0, m2 = 0, m3 = 0;
+  for (int s = 0; s < n; ++s) {
+    real_t u1 = sitepos(0, first + s) - o1, u2 = sitepos(1, first + s) - o2, u3 = sitepos(2, first + s) - o3;
+    nearby_image(p, u1, u2, u3);
+    m1 += u1;
+    m2 += u2;
+    m3 += u3;
+  }
+  m1 /= static_cast<real_t>(n);
+  m2 /= static_cast<real_t>(n);
+  m3 /= static_cast<real_t>(n);
+  real_t r2 = 0;
+  for (int s = 0; s < n; ++s) {
+    real_t u1 = sitepos(0, first + s) - o1, u2 = sitepos(1, first + s) - o2, u3 = sitepos(2, first + s) - o3;
+    nearby_image(p, u1, u2, u3);
+    u1 -= m1;
+    u2 -= m2;
+    u3 -= m3;
+    const real_t d2 = u1 * u1 + u2 * u2 + u3 * u3;
+    if (d2 > r2) r2 = d2;
+  }
+  sphere(0, column) = o1 + m1;
+  sphere(1, column) = o2 + m2;
+  sphere(2, column) = o3 + m3;
+  sphere(3, column) = Kokkos::sqrt(r2);
+}
+
+// Are the two spheres farther apart than "reach"? The margin covers
+// the rounding of everything that went into the spheres.
+template <class Sphere>
+KOKKOS_INLINE_FUNCTION bool out_of_reach(const ermod::PairParams& p, const Sphere& a, const int ia,
+                                         const Sphere& b, const int ib, const real_t reach) {
+  const real_t dist2 = shortest_image_bound2(p, a(0, ia) - b(0, ib), a(1, ia) - b(1, ib), a(2, ia) - b(2, ib));
+  const real_t limit = (a(3, ia) + b(3, ib) + reach) * real_t(1.001);
+  return dist2 > limit * limit;  // false if anything is not a number
+}
 
 // Sizes of the per-system arrays.
 struct SystemSize {
@@ -104,6 +270,35 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
                                                  size.ljtype_max);
   const ResidentView<real_t**> uvengy(uvengy_p, slvmax, layout.cnt_end);
 
+  // ---- the spheres of the solute configurations and of the solvent
+  // molecules (see the top of the file)
+  const int mode = pretest_mode();
+  const bool pretest = (mode != 0);
+  const real_t reach = (p.upljcut > p.reelcut) ? p.upljcut : p.reelcut;
+  Spheres& sph = spheres();
+  if (pretest) {
+    Spheres::grow(sph.solute, "ermod::realcal::solute_spheres", ncnt);
+    Spheres::grow(sph.solvent, "ermod::realcal::solvent_spheres", slvmax);
+  }
+  const ermod::DeviceView<real_t**> solute_sphere = sph.solute, solvent_sphere = sph.solvent;
+  if (pretest) {
+    Kokkos::parallel_for(
+        "ermod::realcal::solute_spheres", Kokkos::RangePolicy<ermod::ExecSpace>(0, ncnt),
+        KOKKOS_LAMBDA(const int c) {
+          const int cnt = cnt_begin + c;
+          const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+          const int ati0 = mol_begin_index(tagslt - 1) - 1;
+          const int pos0 = shifted_solute ? ati0 + cnt * ismax : ati0;
+          molecule_sphere(p, sitepos, pos0, ismax, solute_sphere, c);
+        });
+    Kokkos::parallel_for(
+        "ermod::realcal::solvent_spheres", Kokkos::RangePolicy<ermod::ExecSpace>(0, slvmax),
+        KOKKOS_LAMBDA(const int k) {
+          const int i = use_tagpt ? tagpt(k) : k + 1;
+          molecule_sphere(p, sitepos, mol_begin_index(i - 1) - 1, numsite(i - 1), solvent_sphere, k);
+        });
+  }
+
   // One thread per (solute configuration, solvent molecule). The site
   // loops run inside the thread, so each uvengy element has a single
   // writer: no atomic update is needed and the result does not depend
@@ -125,6 +320,13 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
         const int pos0 = shifted_solute ? ati0 + cnt * ismax : ati0;
         const int atj0 = mol_begin_index(i - 1) - 1;
         const int jsmax = numsite(i - 1);
+
+        if (pretest && ismax > 0 && jsmax > 0 &&
+            out_of_reach(p, solute_sphere, c, solvent_sphere, k, reach)) {
+          // what the loops below come to when every pair gives zero
+          uvengy(k, cnt) = uvengy(k, cnt) + real_t(0);
+          return;
+        }
 
         real_t uv = uvengy(k, cnt);
         for (int is = 0; is < ismax; ++is) {
@@ -150,12 +352,42 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
         uvengy(k, cnt) = uv;
       });
 
-  // Fortran expects the result when the call returns: wait until the
-  // kernel has finished.
+  // the caller expects the result when the call returns: wait until
+  // the kernel has finished
   Kokkos::fence(label);
+
+  if (mode == 2) {
+    std::int64_t skipped = 0;
+    Kokkos::parallel_reduce(
+        "ermod::realcal::count_skipped", Kokkos::RangePolicy<ermod::ExecSpace>(0, ncnt * slvmax),
+        KOKKOS_LAMBDA(const int idx, std::int64_t& n) {
+          const int c = idx / slvmax;
+          const int k = idx - c * slvmax;
+          const int tagslt = use_sltlist ? sltlist(cnt_begin + c) : tagslt_fixed;
+          const int i = use_tagpt ? tagpt(k) : k + 1;
+          if (use_tagpt && i == tagslt) return;
+          if (ismax > 0 && numsite(i - 1) > 0 && out_of_reach(p, solute_sphere, c, solvent_sphere, k, reach)) ++n;
+        },
+        skipped);
+    pretest_skipped() = skipped;
+  }
 }
 
 }  // namespace
+
+namespace ermod {
+void realcal_release() { spheres() = Spheres(); }
+}  // namespace ermod
+
+extern "C" {
+
+// For the tests: 1 = leave out molecules too far apart (the default),
+// 0 = look at every pair of sites, 2 = as 1 and count the pairs of
+// molecules left out by the next kernel (ermod_realcal_skipped).
+void ermod_realcal_set_pretest(int mode) { pretest_mode() = mode; }
+std::int64_t ermod_realcal_skipped() { return pretest_skipped(); }
+
+}  // extern "C"
 
 extern "C" {
 

@@ -22,6 +22,8 @@
 #include <Kokkos_Core.hpp>
 
 #include <cmath>
+#include <cstring>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <random>
@@ -33,6 +35,8 @@
 using R = ermod::real_t;
 
 extern "C" {
+void ermod_realcal_set_pretest(int mode);
+std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext,
                         int ljtype_max, const int* sltlist, const int* tagpt,
@@ -51,6 +55,10 @@ void ermod_realcal_bare(const ermod::PairParams*, int tagslt, int cnt,
                         const int* mol_begin_index, const int* numsite,
                         const int* ljtype, const R* charge, const R* sitepos,
                         const R* ljene_mat, const R* ljlensq_mat, R* uvengy);
+}
+
+namespace ermod {
+void realcal_release();
 }
 
 namespace {
@@ -311,6 +319,33 @@ int main(int argc, char** argv) {
           }
           Kokkos::deep_copy(ermod::FortranView<R*>(uv.data(), uv.size()), d_uv);
 
+          // ---- the same with every pair of sites looked at: the test
+          // of the molecules as a whole must not change a single bit
+          std::vector<R> uv_all(slvmax * ncol, R(0.25));
+          auto d_uv_all = to_device("uvengy_all", uv_all);
+          ermod_realcal_set_pretest(0);
+          switch (kernel) {
+            case SOLN:
+              ermod_realcal_soln(&p, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
+                                 d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(),
+                                 d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(), d_uv_all.data());
+              break;
+            case REFS:
+            case BARE_REFS:
+              ermod_realcal_refs(&p, tagslt, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
+                                 d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(), d_pos.data(),
+                                 d_eps.data(), d_sg2.data(), d_uv_all.data());
+              break;
+            case BARE:
+              ermod_realcal_bare(&p, tagslt, bare_cnt, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
+                                 d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(),
+                                 d_pos.data(), d_eps.data(), d_sg2.data(), d_uv_all.data());
+              break;
+          }
+          ermod_realcal_set_pretest(1);
+          Kokkos::deep_copy(ermod::FortranView<R*>(uv_all.data(), uv_all.size()), d_uv_all);
+          const bool same_bits = (std::memcmp(uv.data(), uv_all.data(), uv.size() * sizeof(R)) == 0);
+
           double maxdiff = 0, maxref = 0;
           int nonzero = 0;
           bool finite = true;
@@ -322,11 +357,143 @@ int main(int argc, char** argv) {
             if (ref[q] != 0.0) ++nonzero;
           }
           const double tol = (sizeof(R) == 8 ? 1e-11 : 2e-4) * std::max(1.0, maxref);
-          const bool ok = finite && (maxdiff < tol) && (nonzero > 0);
+          const bool ok = finite && (maxdiff < tol) && (nonzero > 0) && same_bits;
           if (!ok) ++nfail;
           std::printf("%-9s cell=%d ljswitch=%d  elements=%4d (non-zero %4d)  max|E|=%.3e  max diff=%.3e  %s\n",
                       kernel_name[kernel], geom, sw, slvmax * ncol, nonzero, maxref, maxdiff, ok ? "ok" : "FAIL");
         }
+
+    // ---- Molecules too far apart are left out as a whole. Larger
+    // cells, so that this happens for most pairs; the sites wrapped
+    // into the cell one by one, as in the program, so that molecules
+    // lie across its edges; a Coulomb term without screening, so that
+    // a pair of sites left out by mistake would show. The energies
+    // must be the same bit for bit as with every pair looked at.
+    for (int trial = 0; trial < 12; ++trial)
+      for (int geom = 0; geom < 3; ++geom) {
+        const int nsolv = 300, nins = 5, ismax = 9;
+        System b;
+        b.ismax = ismax;
+        b.ntype = 2;
+        b.nummol = nsolv + 1;
+        for (int m = 0; m < nsolv; ++m) b.numsite.push_back(m % 7 == 0 ? 5 : 3);
+        b.numsite.push_back(ismax);
+        b.mbi.resize(b.nummol + 1);
+        b.mbi[0] = 1;
+        for (int m = 0; m < b.nummol; ++m) b.mbi[m + 1] = b.mbi[m] + b.numsite[m];
+        b.numatm = b.mbi[b.nummol] - 1;
+        b.numatm_ext = b.numatm + (nins - 1) * ismax;
+        b.ljtype.assign(b.numatm, 1);
+        b.charge.resize(b.numatm);
+        for (auto& q : b.charge) q = R(0.2 + 0.6 * U(rng));  // never zero
+        b.eps.assign(4, R(0.1));
+        b.sg2.assign(4, R(9.0));
+
+        const double len[3] = {52.0 + 6 * U(rng), 47.0 + 6 * U(rng), 44.0 + 6 * U(rng)};
+        double cell[9] = {len[0], 0, 0, 0, len[1], 0, 0, 0, len[2]};
+        if (geom == 2) { cell[3] = 9.0 * (U(rng) - 0.5); cell[6] = 12.0 * (U(rng) - 0.5); cell[7] = 10.0 * (U(rng) - 0.5); }
+        // geom 0 is not periodic: no wrapping there
+        b.pos.assign(3 * b.numatm_ext, R(0));
+        for (int m = 0; m < b.nummol + nins - 1; ++m) {
+          const int a0 = (m < b.nummol) ? b.mbi[m] - 1 : b.numatm + (m - b.nummol) * ismax;
+          const int na = (m < b.nummol) ? b.numsite[m] : ismax;
+          const double size = (m < nsolv) ? 2.0 : 7.0;
+          const double c[3] = {U(rng) * len[0], U(rng) * len[1], U(rng) * len[2]};
+          for (int a = a0; a < a0 + na; ++a) {
+            double x[3];
+            for (int d = 0; d < 3; ++d) x[d] = c[d] + size * (U(rng) - 0.5);
+            if (geom)
+              for (int n = 2; n >= 0; --n) {
+                const double sh = std::floor(x[n] / cell[4 * n]);
+                for (int d = 0; d < 3; ++d) x[d] -= cell[d + 3 * n] * sh;
+              }
+            for (int d = 0; d < 3; ++d) b.pos[d + 3 * a] = R(x[d]);
+          }
+        }
+
+        ermod::PairParams p{};
+        p.upljcut = R(trial % 3 == 1 ? 14.0 : 12.0);
+        p.lwljcut = R(10.0);
+        p.reelcut = R(trial % 3 == 2 ? 14.0 : 12.0);
+        p.screen = R(0);
+        p.periodic = geom ? 1 : 0;
+        p.is_cuboid = (geom == 1);
+        p.ljswitch = trial % 2;
+        for (int d = 0; d < 3; ++d) {
+          p.half_cell[d] = R(0.5 * len[d]);
+          p.invcell_normal[d] = R(1.0 / cell[4 * d]);
+        }
+        for (int q = 0; q < 9; ++q) p.cell_normal[q] = R(cell[q]);
+
+        const int tagslt = b.nummol;
+        std::vector<int> tagpt;
+        for (int m = 1; m <= b.nummol; ++m) tagpt.push_back(m);  // the solute itself among them
+        const std::vector<int> sltlist = {tagslt};
+        auto d_sltlist = to_device("sltlist", sltlist);
+        auto d_tagpt = to_device("tagpt", tagpt);
+        auto d_mbi = to_device("mol_begin_index", b.mbi);
+        auto d_numsite = to_device("numsite", b.numsite);
+        auto d_ljtype = to_device("ljtype", b.ljtype);
+        auto d_charge = to_device("charge", b.charge);
+        auto d_pos = to_device("sitepos", b.pos);
+        auto d_eps = to_device("ljene_mat", b.eps);
+        auto d_sg2 = to_device("ljlensq_mat", b.sg2);
+
+        for (int kernel = SOLN; kernel <= BARE; ++kernel) {
+          const bool refs = (kernel == REFS);
+          const int slvmax = refs ? nsolv : int(tagpt.size());
+          const int ncolumn = refs ? nins : 1;
+          // zeros of both signs and other values to start from (a
+          // negative zero becomes a positive one also where nothing
+          // interacts: the kernel adds zero to it)
+          std::vector<R> start(slvmax * ncolumn);
+          for (int q = 0; q < slvmax * ncolumn; ++q)
+            start[q] = (q % 5 == 0) ? R(-0.0) : (q % 5 == 1) ? R(U(rng) - 0.5) : R(0);
+          std::vector<R> got[2];
+          std::int64_t skipped = 0;
+          for (int pass = 0; pass < 2; ++pass) {
+            auto d_uv = to_device("uvengy", start);
+            ermod_realcal_set_pretest(pass == 0 ? 0 : 2);
+            switch (kernel) {
+              case SOLN:
+                ermod_realcal_soln(&p, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype, d_sltlist.data(),
+                                   d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(),
+                                   d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+                break;
+              case REFS:
+                ermod_realcal_refs(&p, tagslt, nins, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                   d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(), d_pos.data(),
+                                   d_eps.data(), d_sg2.data(), d_uv.data());
+                break;
+              default:
+                ermod_realcal_bare(&p, tagslt, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                   d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(),
+                                   d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+                break;
+            }
+            if (pass == 1) skipped = ermod_realcal_skipped();
+            ermod_realcal_set_pretest(1);
+            got[pass].resize(start.size());
+            Kokkos::deep_copy(ermod::FortranView<R*>(got[pass].data(), got[pass].size()), d_uv);
+          }
+          int differ = 0, interacting = 0;
+          for (std::size_t q = 0; q < start.size(); ++q) {
+            if (std::memcmp(&got[0][q], &got[1][q], sizeof(R)) != 0) ++differ;
+            if (std::memcmp(&got[0][q], &start[q], sizeof(R)) != 0) ++interacting;
+          }
+          const std::int64_t pairs = static_cast<std::int64_t>(slvmax) * ncolumn;
+          // in a periodic cell this large most molecules are out of reach
+          const bool ok = (differ == 0) && (interacting > 0) && (skipped > 0) && (skipped < pairs) &&
+                          (geom == 0 || 2 * skipped > pairs);
+          if (!ok) ++nfail;
+          if (!ok || trial == 0)
+            std::printf("left out  %-5s cell=%d  pairs of molecules=%5lld  left out %5lld  changed by the kernel %5d  "
+                        "elements that differ %d  %s\n",
+                        kernel_name[kernel], geom, static_cast<long long>(pairs), static_cast<long long>(skipped),
+                        interacting, differ, ok ? "ok" : "FAIL");
+        }
+      }
+    ermod::realcal_release();
     std::printf("real=%zu bytes\n", sizeof(R));
   }
   Kokkos::finalize();

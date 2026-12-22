@@ -66,6 +66,10 @@ void reciprocal_release();
 // (engproc.cpp). Called before Kokkos is finalized.
 void engproc_release();
 
+// Release the device scratch arrays of the real-space kernels
+// (realcal.cpp). Called before Kokkos is finalized.
+void realcal_release();
+
 // Release the real-space object with its coordinates (realspace.cpp).
 // Called before Kokkos is finalized.
 void realspace_release();
