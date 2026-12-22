@@ -1,0 +1,2 @@
+# build directories (cmake -B build, build-cpu, ...)
+/build*/

@@ -180,25 +180,29 @@ mpirun -np 8 erdst         # eight processes
 - With the environment variable `ERMOD_DEBUG` set, the terms of the
   self-energy of every insertion are printed to standard error.
 
+`parameters_er.example` at the top of this repository is an example of
+the file `parameters_er`. The scripts in `tools/` write the other input
+files.
+
+## Trajectory plugins
+
+`erdst` reads the trajectory through the plugins of VMD, choosing the
+plugin by the extension of the file that `HISTORY` links to.
+
+- `vmdplugins/libexec/` holds ready-built plugins for Linux on x86-64:
+  `dcdplugin.so` (DCD files of CHARMM, NAMD and others),
+  `gromacsplugin.so` (the trajectory files of GROMACS) and
+  `netcdfplugin.so` (NetCDF files of AMBER). These are what
+  `cmake --install` installs.
+- On another kind of machine, or for another format, build the plugins
+  from the sources in `vmdplugins/`: `make` in that directory builds
+  all of them into `vmdplugins/compile/` (the NetCDF plugin needs the
+  NetCDF library), and for instance
+  `mkdir -p compile; make dcdplugin.so gromacsplugin.so` only those
+  named. Copy the plugins you need to `vmdplugins/libexec/` before
+  installing, or name their directory in `ERMOD_PLUGINS`.
+
 ## Status
-
-| Part | Where (in `erdst/`) |
-|---|---|
-| Real-space energy, cell normalization, intramolecular Ewald correction (`realcal`) | C++ throughout: Kokkos, `host/realspace.cpp` |
-| PME / PPPM reciprocal space, 3D FFT | C++ throughout: Kokkos, Kokkos-FFT, `host/pme.cpp` |
-| Energy array, correlation histogram, residual term (`engproc`) | Kokkos |
-| Arrays on the device (allocation, transfers) | C++ (`kokkos/device_data.cpp`) |
-| Random numbers, B-splines, rigid-body fitting, PME tables | C++ (`host/`) |
-| Settings: `&ene_param` of `parameters_er`, defaults, consistency checks | C++ (`host/ene_param.cpp`, `host/namelist.cpp`) |
-| Molecules and force field: `MDinfo`, `SltInfo`, `MolPrm*`, `LJTable` | C++ (`host/topology.cpp`, `host/listio.hpp`) |
-| Insertion of the solute: position, orientation, acceptance, reference structure (`RefInfo`) | C++ (`host/insertion.cpp`) |
-| Energy coordinate: solute and solvent species, mesh of the histograms (`&hist`, `EcdInfo`, `EcdMesh`), bin of an energy | C++ (`host/energy_mesh.cpp`) |
-| One solute configuration: weight, binning and sums of the histograms, cell geometry, correction for the net charge, test of the region of the solute; averages of a block of the trajectory | C++ (`host/accumulate.cpp`) |
-| Reading the configurations: frames of `HISTORY` and `SltConf` (through the VMD plugins), weights (`SysWght`, `SltWght`), order of the particles (`PermIndex`), rejection of solute structures | C++ (`host/trajectory.cpp`, `host/vmd_frames.cpp`) |
-| Processes of a run (MPI: start and end, dealing out the frames, sums over the processes); messages of errors and warnings | C++ (`parallel/parallel.cpp`, `host/messages.cpp`) |
-| Output files (`engsln`/`engref`, `corsln`/`corref`, `slfeng`, `aveuv.tt`, `weight_*`, `uvrange.tt`, `flcuv.tt`, `progress.tt`) | C++ (`host/output.cpp`, `host/fortran_format.hpp`) |
-| Main program: the order of the calls for a frame and for a block of the trajectory | C++ (`driver/erdst.cpp`) |
-
 
 Tested so far, all in single precision: NVIDIA GPU (Kokkos CUDA) with
 a single process; CPU (Kokkos Serial) with a single process and with
@@ -219,7 +223,16 @@ place: an executable linked by an Intel compiler, for instance, takes
 
 The C++ follows the Fortran of ERmod operation by operation. Where the
 Fortran looks wrong, the line is either corrected and listed here, or
-kept and marked `NOTE` in the source.
+kept and marked `NOTE` in the source. (The files named below are in
+`erdst/`.)
+
+Not available:
+
+- Settings of `parameters_er`: `block_threshold`, `solute_self_calc`,
+  `solute_LatticeSum`, `solute_cut_ele`, `solute_cut_lwlj` and
+  `solute_cut_uplj` of ERmod are not settings of this program. A
+  `parameters_er` that has one of them is rejected, with a message
+  that names the variable; remove the line.
 
 Corrected:
 
@@ -303,62 +316,13 @@ simulation cell written by current MD programs does not take:
 
 ## For developers
 
-### Arrays on the host and on the device
+`erdst/README.md` describes the layout of the sources, which part of
+the program is where, and the tests.
 
-The arrays that the kernels use live on the host, in the main program,
-and each has a counterpart in the memory of the Kokkos backend that is
-found through the address of the host array
-(`erdst/kokkos/device_data.cpp`):
+## License
 
-| Function | What it does |
-|---|---|
-| `ermod_dev_create(x, bytes)` | makes the counterpart of `x` on the device |
-| `ermod_dev_to_device(x)` | copies `x` to its counterpart |
-| `ermod_dev_to_host(x)` | copies the counterpart back to `x` |
-| `ermod_dev_ptr(x)` | the address of the counterpart, to pass to a kernel |
-
-With a CPU backend the counterpart is the array itself: nothing is
-allocated or copied. Turning these arrays into Kokkos views owned by
-the parts that use them is left for the work on performance.
-
-### Layout of `erdst/`
-
-- `driver/erdst.cpp` : the main program. It follows the Fortran program
-  it was written from, routine by routine (the comments name them).
-- `kokkos/` : the kernels and what belongs to the device.
-  `ermod_kokkos.hpp` (view types), `ermod_kokkos.cpp` (start-up,
-  shut-down and self-test), `device_data.cpp` (device copies of the
-  host arrays), `pair_energy.hpp` (energy of one pair of sites),
-  `realcal.cpp` (real-space kernels), `realspace.cpp` (the real-space
-  part as one object: it owns the coordinates in the normal system and
-  drives the kernels), `recpcal.cpp` (reciprocal-space kernels),
-  `reciprocal.cpp` (the reciprocal-space part as one object: it owns
-  the grids and tables as Kokkos views), `fft.cpp` (3D FFT through
-  Kokkos-FFT), `engproc.cpp` (kernels on the energy array and the
-  correlation histogram).
-- `host/` : everything else, without Kokkos. `randgen.hpp`
-  (xoshiro256**), `spline.hpp` (B-splines), `bestfit.cpp` (centre of
-  mass, quaternion rotation, best fit), `pme.cpp` (spline weights of a
-  site, Green's function of PME and PPPM), `realspace.cpp` (normal
-  coordinates, parameters of the pair energy, intramolecular Ewald
-  correction), `pair_params.hpp`, `namelist.cpp` (reader for Fortran
-  namelist input), `ene_param.cpp` (the settings of `parameters_er`),
-  `constants.hpp` (their numeric codes), `listio.hpp` (list-directed
-  input as Fortran reads it), `topology.cpp` (molecules and force
-  field), `insertion.cpp` (insertion of the solute, reference
-  structure), `energy_mesh.cpp` (mesh of the energy histograms, bin of
-  an energy), `accumulate.cpp` (one configuration into the histograms,
-  averages of a block), `trajectory.cpp` (reading the configurations),
-  `vmd_frames.cpp` and `vmdfio.c` (its connection to the VMD plugins;
-  part of the program only), `output.cpp` (the output files), `fortran_format.hpp`
-  (formatted output as Fortran writes it), `messages.cpp` (errors and
-  warnings), `literal.hpp`, `real.hpp` (working precision).
-- `parallel/parallel.cpp` : the processes of a run; the layer over MPI.
-- `tests/` : `test_realcal`, `test_realspace`, `test_fft`,
-  `test_recpcal`, `test_reciprocal`, `test_engproc`, `test_device_data`
-  (the kernels against plain host code), `test_parallel` (the process
-  layer), `test_host` (the host-side parts against known answers and
-  properties, on the sample files and systems of `tests/data/`), and
-  the tests `run_*`, which run the whole program on small systems
-  (`run_erdst.cmake`; trajectories from `make_trajectory.cpp`) and
-  compare its averages with `tests/reference/` (`compare_numbers.cpp`).
+ERmod is distributed under the GNU General Public License; see
+`LICENSE`. The VMD plugins under `vmdplugins/` are developed by the
+Theoretical and Computational Biophysics Group, University of Illinois
+at Urbana-Champaign, and come under their own license; see
+`vmdplugins/LICENSE`.

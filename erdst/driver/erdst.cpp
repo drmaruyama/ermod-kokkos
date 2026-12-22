@@ -957,7 +957,7 @@ void Erdst::run() {
   }
 
   if (myrank_ == 0) {
-    std::printf(" ERmod %s, Copyright (C) 2000- ERmod-OpenACC authors \n", ERMOD_VERSION);
+    std::printf(" ERmod %s, Copyright (C) 2000- ERmod-Kokkos authors \n", ERMOD_VERSION);
     std::printf(" ERmod comes with ABSOLUTELY NO WARRANTY.\n");
     std::printf(" This is free software, and you can redistribute it\n");
     std::printf(" and/or modify it under certain conditions.\n");
