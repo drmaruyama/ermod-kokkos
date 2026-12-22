@@ -1,0 +1,6 @@
+&ene_param
+      iseed = 99, slttype = 1,
+      boxshp = 0, estype = 1, cltype = 0,
+      elecut = 1.0e3, upljcut = 15, lwljcut = 13,
+      wgtsys = 1, selfcal = 1, force_calculation = .false.
+/

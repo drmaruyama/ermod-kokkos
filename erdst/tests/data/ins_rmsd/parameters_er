@@ -1,0 +1,4 @@
+&ene_param
+      iseed = 1, slttype = 2, cltype = 2, screen = 0.3, ms1max = 32, maxins = 3,
+      insposition = 5, lwreg = 0.0, upreg = 4.0, refspec = 1
+/

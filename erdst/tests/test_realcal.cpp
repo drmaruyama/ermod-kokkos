@@ -1,0 +1,338 @@
+// -*- C++ -*-
+// ERmod - Energy Representation Module
+// Copyright (C) 2000- The ERmod authors
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+
+// Check of the real-space kernels that needs no input files: a small
+// random system is evaluated by the Kokkos kernels (on the GPU in a GPU
+// build) and by a plain double-precision transliteration of the loops
+// of realcal.F90 on the host. Covered: realcal_soln, realcal_refs,
+// realcal_bare and realcal_bare_refs, each with every LJ switching
+// scheme and with a non-periodic, a rectangular and a triclinic cell.
+
+#include <Kokkos_Core.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "pair_energy.hpp"
+
+using R = ermod::real_t;
+
+extern "C" {
+void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
+                        int ismax, int nummol, int numatm, int numatm_ext,
+                        int ljtype_max, const int* sltlist, const int* tagpt,
+                        const int* mol_begin_index, const int* numsite,
+                        const int* ljtype, const R* charge, const R* sitepos,
+                        const R* ljene_mat, const R* ljlensq_mat, R* uvengy);
+void ermod_realcal_refs(const ermod::PairParams*, int tagslt, int maxdst,
+                        int slvmax, int ismax, int nummol, int numatm,
+                        int numatm_ext, int ljtype_max,
+                        const int* mol_begin_index, const int* numsite,
+                        const int* ljtype, const R* charge, const R* sitepos,
+                        const R* ljene_mat, const R* ljlensq_mat, R* uvengy);
+void ermod_realcal_bare(const ermod::PairParams*, int tagslt, int cnt,
+                        int slvmax, int ismax, int nummol, int numatm,
+                        int numatm_ext, int ljtype_max, const int* tagpt,
+                        const int* mol_begin_index, const int* numsite,
+                        const int* ljtype, const R* charge, const R* sitepos,
+                        const R* ljene_mat, const R* ljlensq_mat, R* uvengy);
+}
+
+namespace {
+
+enum Kernel { SOLN, REFS, BARE, BARE_REFS };
+const char* const kernel_name[] = {"soln", "refs", "bare", "bare_refs"};
+
+template <class T>
+ermod::DeviceView<T*> to_device(const char* name, const std::vector<T>& v) {
+  ermod::DeviceView<T*> d(
+      Kokkos::view_alloc(std::string(name), Kokkos::WithoutInitializing),
+      v.size());
+  Kokkos::deep_copy(d, ermod::FortranView<const T*>(v.data(), v.size()));
+  return d;
+}
+
+// coefficients of the GROMACS force switch (calc_gmx_switching_force_params)
+void gmx_switch(int pw, double lw, double up, double& A, double& B, double& C) {
+  const double df = up - lw;
+  A = -pw * ((pw + 4) * up - (pw + 1) * lw) / (std::pow(up, pw + 2) * df * df) / 3.0;
+  B = pw * ((pw + 3) * up - (pw + 1) * lw) / (std::pow(up, pw + 2) * df * df * df) / 4.0;
+  C = 1.0 / std::pow(up, pw) - A * df * df * df - B * df * df * df * df;
+}
+
+struct System {
+  int nummol, numatm, numatm_ext, ntype, ismax;
+  std::vector<int> numsite, mbi, ljtype;
+  std::vector<R> charge, eps, sg2, pos;
+};
+
+// Energy of one pair of sites, written after the Fortran source with
+// arrays and pow(), in double precision. "bare" selects q q / r.
+double pair_reference(const ermod::PairParams& p, const System& s, int ati,
+                      int ati_pos, int atj, bool bare) {
+  const double up = p.upljcut, lw = p.lwljcut;
+  const int ti = s.ljtype[ati - 1], tj = s.ljtype[atj - 1];
+  double x[3];
+  for (int d = 0; d < 3; ++d)
+    x[d] = double(s.pos[d + 3 * (ati_pos - 1)]) - double(s.pos[d + 3 * (atj - 1)]);
+  if (p.periodic) {
+    if (p.is_cuboid) {
+      for (int d = 0; d < 3; ++d)
+        x[d] = p.half_cell[d] - std::fabs(p.half_cell[d] - std::fabs(x[d]));
+    } else {
+      for (int n = 2; n >= 0; --n) {
+        const double sh = std::round(x[n] * double(p.invcell_normal[n]));
+        for (int d = 0; d < 3; ++d) x[d] -= double(p.cell_normal[d + 3 * n]) * sh;
+      }
+    }
+  }
+  const double dis2 = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+  const double rst = std::sqrt(dis2);
+  double eplj, epcl;
+  if (rst > up) {
+    eplj = 0;
+  } else {
+    const double e = s.eps[(ti - 1) + s.ntype * (tj - 1)];
+    const double s2 = s.sg2[(ti - 1) + s.ntype * (tj - 1)];
+    const double invr2 = s2 / dis2, invr6 = invr2 * invr2 * invr2;
+    if (p.ljswitch == 0 || p.ljswitch == 1) {
+      eplj = 4.0 * e * invr6 * (invr6 - 1.0);
+      if (rst > lw) {
+        double swth;
+        if (p.ljswitch == 0) {
+          swth = (2.0 * dis2 + up * up - 3.0 * lw * lw) *
+                 std::pow(dis2 - up * up, 2) / std::pow(up * up - lw * lw, 3);
+        } else {
+          const double f = (rst - lw) / (up - lw);
+          swth = 1.0 - 10.0 * std::pow(f, 3) + 15.0 * std::pow(f, 4) - 6.0 * std::pow(f, 5);
+        }
+        eplj *= swth;
+      }
+    } else if (p.ljswitch == 2) {
+      const double s6 = s2 * s2 * s2;
+      const double l3 = p.lwljcut3, u3 = p.upljcut3, l6 = p.lwljcut6, u6 = p.upljcut6;
+      double va, vb;
+      if (rst <= lw) {
+        va = invr6 * invr6 - s6 * s6 / (l6 * u6);
+        vb = invr6 - s6 / (l3 * u3);
+      } else {
+        va = u6 / (u6 - l6) * std::pow(invr6 - s6 / u6, 2);
+        vb = u3 / (u3 - l3) * std::pow(std::sqrt(invr6) - std::sqrt(s6) / u3, 2);
+      }
+      eplj = 4.0 * e * (va - vb);
+    } else {
+      const double s6 = s2 * s2 * s2;
+      double va, vb;
+      if (rst <= lw) {
+        va = invr6 * invr6 - s6 * s6 * double(p.repC);
+        vb = invr6 - s6 * double(p.attC);
+      } else {
+        const double f = rst - lw;
+        va = invr6 * invr6 - s6 * s6 * (double(p.repA) * std::pow(f, 3) + double(p.repB) * std::pow(f, 4) + double(p.repC));
+        vb = invr6 - s6 * (double(p.attA) * std::pow(f, 3) + double(p.attB) * std::pow(f, 4) + double(p.attC));
+      }
+      eplj = 4.0 * e * (va - vb);
+    }
+  }
+  if (rst >= double(p.reelcut)) {
+    epcl = 0;
+  } else {
+    const double qq = double(s.charge[ati - 1]) * double(s.charge[atj - 1]);
+    epcl = bare ? qq / rst : qq * (1.0 - std::erf(double(p.screen) * rst)) / rst;
+  }
+  return eplj + epcl;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Kokkos::initialize(argc, argv);
+  int nfail = 0;
+  {
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<double> U(0, 1);
+
+    // 40 solvent molecules of 3 sites, 2 of 5 sites, 2 solute molecules
+    // of 7 sites. The last molecule doubles as the inserted solute of
+    // the reference-solvent kernels: room for the coordinates of its
+    // further insertions follows the regular sites.
+    const int nsolv3 = 40, nsolv5 = 2, nslt = 2, ncol = 3;
+    System s;
+    s.ismax = 7;
+    s.ntype = 4;
+    s.nummol = nsolv3 + nsolv5 + nslt;
+    for (int m = 0; m < nsolv3; ++m) s.numsite.push_back(3);
+    for (int m = 0; m < nsolv5; ++m) s.numsite.push_back(5);
+    for (int m = 0; m < nslt; ++m) s.numsite.push_back(s.ismax);
+    s.mbi.resize(s.nummol + 1);
+    s.mbi[0] = 1;
+    for (int m = 0; m < s.nummol; ++m) s.mbi[m + 1] = s.mbi[m] + s.numsite[m];
+    s.numatm = s.mbi[s.nummol] - 1;
+    s.numatm_ext = s.numatm + (ncol - 1) * s.ismax;
+    s.ljtype.resize(s.numatm);
+    s.charge.resize(s.numatm);
+    for (int a = 0; a < s.numatm; ++a) {
+      s.ljtype[a] = 1 + int(U(rng) * s.ntype) % s.ntype;
+      s.charge[a] = R(U(rng) - 0.5);
+    }
+    s.eps.resize(s.ntype * s.ntype);
+    s.sg2.resize(s.ntype * s.ntype);
+    // deliberately non-symmetric, so that a transposed index shows up
+    for (int q = 0; q < s.ntype * s.ntype; ++q) {
+      s.eps[q] = R(0.05 + 0.1 * U(rng));
+      s.sg2[q] = R(std::pow(2.5 + U(rng), 2));
+    }
+
+    // soln, bare: the solvent list contains a solute molecule on
+    // purpose, to exercise the "solvent is the solute itself" skip.
+    const std::vector<int> sltlist = {s.nummol - 1, s.nummol};
+    std::vector<int> tagpt;
+    for (int m = 1; m <= nsolv3 + nsolv5; ++m) tagpt.push_back(m);
+    tagpt.push_back(s.nummol);
+
+    const double L[3] = {22.0, 25.0, 27.0};
+    for (int kernel = SOLN; kernel <= BARE_REFS; ++kernel)
+      for (int geom = 0; geom < 3; ++geom)
+        for (int sw = 0; sw < 4; ++sw) {
+          const bool bare = (kernel == BARE || kernel == BARE_REFS);
+          const bool refs = (kernel == REFS || kernel == BARE_REFS);
+
+          double cell[9] = {L[0], 0, 0, 0, L[1], 0, 0, 0, L[2]};
+          if (geom == 2) { cell[3] = 3.0; cell[6] = -4.0; cell[7] = 5.0; }  // upper triangular
+          s.pos.assign(3 * s.numatm_ext, R(0));
+          for (int m = 0; m < s.nummol + ncol - 1; ++m) {
+            // molecules beyond nummol are the further insertions
+            const int a0 = (m < s.nummol) ? s.mbi[m] - 1 : s.numatm + (m - s.nummol) * s.ismax;
+            const int na = (m < s.nummol) ? s.numsite[m] : s.ismax;
+            const double c[3] = {U(rng) * L[0], U(rng) * L[1], U(rng) * L[2]};
+            for (int a = a0; a < a0 + na; ++a)
+              for (int d = 0; d < 3; ++d)
+                s.pos[d + 3 * a] = R(c[d] + 1.5 * (U(rng) - 0.5) + (geom ? 40.0 * (int(U(rng) * 3) - 1) : 0.0));
+          }
+
+          ermod::PairParams p{};
+          const double up = 12.0, lw = 10.0;
+          p.upljcut = R(up);
+          p.lwljcut = R(lw);
+          p.screen = (geom && !bare) ? R(0.27) : R(0);
+          p.reelcut = geom ? R(12.0) : std::numeric_limits<R>::max();
+          p.periodic = geom ? 1 : 0;
+          p.is_cuboid = (geom == 1);
+          p.ljswitch = sw;
+          for (int d = 0; d < 3; ++d) {
+            p.half_cell[d] = R(0.5 * L[d]);
+            p.invcell_normal[d] = R(1.0 / cell[4 * d]);
+          }
+          for (int q = 0; q < 9; ++q) p.cell_normal[q] = R(cell[q]);
+          double rA, rB, rC, aA, aB, aC;
+          gmx_switch(12, lw, up, rA, rB, rC);
+          gmx_switch(6, lw, up, aA, aB, aC);
+          p.lwljcut3 = R(lw * lw * lw);
+          p.upljcut3 = R(up * up * up);
+          p.lwljcut6 = p.lwljcut3 * p.lwljcut3;
+          p.upljcut6 = p.upljcut3 * p.upljcut3;
+          p.repA = R(rA); p.repB = R(rB); p.repC = R(rC);
+          p.attA = R(aA); p.attB = R(aB); p.attC = R(aC);
+
+          // ---- shape of this kernel's problem
+          const int tagslt = s.nummol;            // refs, bare
+          const int bare_cnt = 2;                 // bare: the one column filled
+          const int slvmax = refs ? s.nummol - 1 : int(tagpt.size());
+          const int maxdst = (kernel == SOLN) ? int(sltlist.size()) : ncol;
+
+          // ---- reference, following the Fortran loops
+          std::vector<double> ref(slvmax * ncol, 0.0);
+          for (int cnt = 1; cnt <= maxdst; ++cnt) {
+            if (kernel == BARE && cnt != bare_cnt) continue;
+            for (int k = 1; k <= slvmax; ++k) {
+              const int slt = (kernel == SOLN) ? sltlist[cnt - 1] : tagslt;
+              const int i = refs ? k : tagpt[k - 1];
+              if (!refs && i == slt) continue;
+              for (int is = 1; is <= s.ismax; ++is) {
+                double pairep = 0;
+                for (int js = 1; js <= s.numsite[i - 1]; ++js) {
+                  const int ati = s.mbi[slt - 1] + (is - 1);
+                  const int ati_pos = refs ? ati + (cnt - 1) * s.ismax : ati;
+                  const int atj = s.mbi[i - 1] + (js - 1);
+                  pairep += pair_reference(p, s, ati, ati_pos, atj, bare);
+                }
+                ref[(k - 1) + slvmax * (cnt - 1)] += pairep;
+              }
+            }
+          }
+
+          // ---- kernel under test. It expects addresses in the memory
+          // of the execution space, so every array goes to the device
+          // first. uvengy starts non-zero: the kernels must add to it
+          // and must leave untouched what is not theirs.
+          std::vector<R> uv(slvmax * ncol, R(0.25));
+          auto d_sltlist = to_device("sltlist", sltlist);
+          auto d_tagpt = to_device("tagpt", tagpt);
+          auto d_mbi = to_device("mol_begin_index", s.mbi);
+          auto d_numsite = to_device("numsite", s.numsite);
+          auto d_ljtype = to_device("ljtype", s.ljtype);
+          auto d_charge = to_device("charge", s.charge);
+          auto d_pos = to_device("sitepos", s.pos);
+          auto d_eps = to_device("ljene_mat", s.eps);
+          auto d_sg2 = to_device("ljlensq_mat", s.sg2);
+          auto d_uv = to_device("uvengy", uv);
+          switch (kernel) {
+            case SOLN:
+              ermod_realcal_soln(&p, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
+                                 d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(),
+                                 d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+              break;
+            case REFS:
+            case BARE_REFS:
+              ermod_realcal_refs(&p, tagslt, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
+                                 d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(), d_pos.data(),
+                                 d_eps.data(), d_sg2.data(), d_uv.data());
+              break;
+            case BARE:
+              ermod_realcal_bare(&p, tagslt, bare_cnt, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
+                                 d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(),
+                                 d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+              break;
+          }
+          Kokkos::deep_copy(ermod::FortranView<R*>(uv.data(), uv.size()), d_uv);
+
+          double maxdiff = 0, maxref = 0;
+          int nonzero = 0;
+          bool finite = true;
+          for (int q = 0; q < slvmax * ncol; ++q) {
+            // a NaN would slip through the comparison below
+            if (!std::isfinite(double(uv[q]))) finite = false;
+            maxdiff = std::max(maxdiff, std::fabs(double(uv[q]) - 0.25 - ref[q]));
+            maxref = std::max(maxref, std::fabs(ref[q]));
+            if (ref[q] != 0.0) ++nonzero;
+          }
+          const double tol = (sizeof(R) == 8 ? 1e-11 : 2e-4) * std::max(1.0, maxref);
+          const bool ok = finite && (maxdiff < tol) && (nonzero > 0);
+          if (!ok) ++nfail;
+          std::printf("%-9s cell=%d ljswitch=%d  elements=%4d (non-zero %4d)  max|E|=%.3e  max diff=%.3e  %s\n",
+                      kernel_name[kernel], geom, sw, slvmax * ncol, nonzero, maxref, maxdiff, ok ? "ok" : "FAIL");
+        }
+    std::printf("real=%zu bytes\n", sizeof(R));
+  }
+  Kokkos::finalize();
+  if (nfail)
+    std::printf("FAILED (%d cases)\n", nfail);
+  else
+    std::printf("ALL OK\n");
+  return nfail;
+}

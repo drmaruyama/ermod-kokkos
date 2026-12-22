@@ -1,0 +1,1009 @@
+// -*- C++ -*-
+// ERmod - Energy Representation Module
+// Copyright (C) 2000- The ERmod authors
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+
+// erdst: the main program. It follows the Fortran program of ERmod it
+// was written from (enganal.F90 with setconf.F90, engproc.F90,
+// insertion.F90, realcal.F90, recpcal.F90 and mpiproc.F90; the comments
+// name the routines), in the same order and with the same arithmetic,
+// on the parts of this directory: host/ (settings, system, energy
+// coordinate, insertion, accumulation, files), kokkos/ (the kernels)
+// and parallel/ (the processes).
+//
+// The arrays live on the host and have copies on the device that are
+// kept by kokkos/device_data.cpp.
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "accumulate.hpp"
+#include "constants.hpp"
+#include "fortran_format.hpp"
+#include "energy_mesh.hpp"
+#include "ene_param.hpp"
+#include "insertion.hpp"
+#include "messages.hpp"
+#include "output.hpp"
+#include "parallel.hpp"
+#include "topology.hpp"
+#include "trajectory.hpp"
+#include "vmd_frames.hpp"
+
+#ifndef ERMOD_VERSION
+#define ERMOD_VERSION ""
+#endif
+
+using ermod::real_t;
+namespace par = ermod::par;
+
+extern "C" {
+// the kernels and the device copies of the arrays (kokkos/)
+void ermod_kokkos_initialize(int device_id, int verbose);
+void ermod_kokkos_finalize();
+int ermod_kokkos_selftest();
+int ermod_kokkos_real_size();
+void ermod_dev_create(void* host, std::int64_t bytes);
+void ermod_dev_to_device(void* host);
+void ermod_dev_to_host(void* host);
+void* ermod_dev_ptr(void* host);
+void ermod_uvengy_clear(int slvmax, int maxdst, real_t* uvengy);
+void ermod_ecorr_clear(int ermax, double* ecorr);
+void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
+void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
+void ermod_ecorr_update(int ermax, double engnmfc, const int* insdst, double* ecorr);
+void ermod_residual_ene_soln(int maxdst, int slvmax, int nummol, real_t screen, real_t volume, const int* sltlist,
+                             const int* tagpt, const real_t* mol_charge, real_t* uvengy);
+void ermod_residual_ene_refs(int tagslt, int maxdst, int slvmax, int nummol, real_t screen, real_t volume,
+                             const real_t* mol_charge, real_t* uvengy);
+int ermod_real_prepare(int boxshp, int natom, const real_t* sitepos, const real_t* cell, real_t elecut, real_t lwljcut,
+                       real_t upljcut, real_t screen, int ljswitch, int* n_rotated, int* n_wrapped);
+void ermod_real_energy_soln(int maxdst, int slvmax, int ismax, int nummol, int numatm, int ljtype_max,
+                            const int* sltlist_dev, const int* tagpt_dev, const int* mol_begin_index_dev,
+                            const int* numsite_dev, const int* ljtype_dev, const real_t* charge_dev,
+                            const real_t* ljene_mat_dev, const real_t* ljlensq_mat_dev, real_t* uvengy_dev);
+void ermod_real_energy_refs(int bare, int tagslt, int maxdst, int slvmax, int ismax, int nummol, int numatm,
+                            int ljtype_max, const int* mol_begin_index_dev, const int* numsite_dev,
+                            const int* ljtype_dev, const real_t* charge_dev, const real_t* ljene_mat_dev,
+                            const real_t* ljlensq_mat_dev, real_t* uvengy_dev);
+void ermod_real_energy_bare(int tagslt, int cnt, int slvmax, int ismax, int nummol, int numatm, int ljtype_max,
+                            const int* tagpt_dev, const int* mol_begin_index_dev, const int* numsite_dev,
+                            const int* ljtype_dev, const real_t* charge_dev, const real_t* ljene_mat_dev,
+                            const real_t* ljlensq_mat_dev, real_t* uvengy_dev);
+real_t ermod_real_self_energy(int first_site, int nsite, const real_t* charge);
+int ermod_recp_init(int order, int ms1, int ms2, int ms3, int nslot, int nummol, int slvmax, const int* tagpt,
+                    const int* numsite);
+void ermod_recp_spline_greenfunc(const real_t* invcl, real_t volume, real_t screen);
+int ermod_recp_pppm_greenfunc(const real_t* invcl, const real_t* cell, real_t volume, real_t screen);
+int ermod_recp_prepare_solvent(int slvmax, const int* tagpt, const int* numsite, const int* mol_begin_index,
+                               const real_t* sitepos, const real_t* invcl);
+void ermod_recp_prepare_solute_soln(int maxdst, const int* sltlist, const int* numsite, const int* mol_begin_index,
+                                    const real_t* sitepos, const real_t* invcl, int numatm,
+                                    const int* mol_begin_index_dev, const real_t* charge_dev);
+void ermod_recp_prepare_solute_refs(int tagslt, int maxdst, const int* numsite, const int* mol_begin_index,
+                                    const real_t* sitepos, const real_t* invcl, int numatm,
+                                    const int* mol_begin_index_dev, const real_t* charge_dev);
+real_t ermod_recp_self_energy(int cnt);
+int ermod_recp_energy_soln(int maxdst, int slvmax, int numatm, const int* tagpt, const int* sltlist_dev,
+                           const int* tagpt_dev, const int* mol_begin_index_dev, const int* numsite_dev,
+                           const real_t* charge_dev, real_t* uvengy_dev);
+int ermod_recp_energy_refs(int maxdst, int slvmax, int numatm, const int* mol_begin_index_dev,
+                           const int* numsite_dev, const real_t* charge_dev, real_t* uvengy_dev);
+}
+
+namespace {
+
+using namespace ermod;  // the constants of the settings
+
+constexpr int tag_cell = 11, tag_coord = 12, tag_weight = 13, tag_sltcrd = 22, tag_sltwgt = 23;
+
+// ---------------------------------------------------- ways to stop
+
+// the settings of the run, for the messages
+const EneParam* run_settings = nullptr;
+const EneParam& settings_for_messages() {
+  static const EneParam none{};
+  return run_settings ? *run_settings : none;
+}
+
+// Ends the run at once, on every process. Nothing is torn down in
+// order (Kokkos is still running), so the objects of the program are
+// not destroyed either: only the output is flushed.
+[[noreturn]] void quit() {
+  std::fflush(nullptr);
+  if (par::size() > 1) par::abort();
+  std::_Exit(1);
+}
+
+// The program cannot go on: what a Fortran "stop 'text'" did.
+[[noreturn]] void stop(const char* text) {
+  std::fflush(stdout);
+  std::fprintf(stderr, "%s\n", text);
+  quit();
+}
+
+// mpiproc::halt_with_error
+[[noreturn]] void halt(const char* code) {
+  std::fputs(error_message(code, settings_for_messages()).c_str(), stdout);
+  quit();
+}
+
+// mpiproc::warning: the run goes on only with force_calculation
+void warning(const char* code) {
+  bool stops = true;
+  std::fputs(warning_message(code, settings_for_messages(), stops).c_str(), stdout);
+  std::fflush(stdout);
+  if (stops) quit();
+}
+
+[[noreturn]] void jacobi_failure() {
+  std::printf(" error on Jacobi routine\n info =          -1\n");
+  stop("");
+}
+
+// ------------------------------------------------- device copies
+
+template <class T>
+void dev_create(std::vector<T>& v) {
+  ermod_dev_create(v.data(), static_cast<std::int64_t>(sizeof(T)) * static_cast<std::int64_t>(v.size()));
+}
+template <class T>
+void dev_to_device(std::vector<T>& v) {
+  ermod_dev_to_device(v.data());
+}
+template <class T>
+void dev_to_host(std::vector<T>& v) {
+  ermod_dev_to_host(v.data());
+}
+template <class T>
+T* dev(std::vector<T>& v) {
+  return static_cast<T*>(ermod_dev_ptr(v.data()));
+}
+
+// ============================================================ the run
+
+class Erdst {
+ public:
+  Erdst() { run_settings = &p_; }
+  ~Erdst() { run_settings = nullptr; }
+  void run();
+
+ private:
+  // set-up
+  void setparam();
+  void enginit();
+  void load_reference();
+  // a block of the trajectory
+  void engclear();
+  void engstore(int stnum);
+  // a frame
+  int getconf_parallel(int maxread);
+  void engconst(int stnum);
+  void get_uv_energy_soln();
+  void get_uv_energy_refs(int stnum);
+  void update_histogram(int cnt);
+  void realcal_prepare();
+  bool check_mol_configuration();
+  // insertion of the solute
+  void instslt_init();
+  void instslt_proc(int cnt);
+  void getsolute(int insml);
+
+  bool pme() const { return p_.cltype == EL_PME || p_.cltype == EL_PPPM; }
+  bool soln() const { return p_.slttype == SLT_SOLN; }
+
+  // settings, system, reference structure, energy coordinate
+  EneParam p_{};
+  Topology t_;
+  RefStructure ref_;
+  EnergyMesh m_;
+
+  // input: the trajectory of the system and the structures of a
+  // flexible solute, the order of the particles
+  VmdFrames history_frames_, solute_frames_;
+  SystemReader system_{history_frames_, p_};
+  SoluteReader solute_{solute_frames_, p_, ref_};
+  Permutation permutation_;
+  // flcuv.tt or progress.tt
+  ProgressFile progress_;
+
+  int myrank_ = 0, nprocs_ = 1, nactive_ = 1;
+
+  // the configuration at hand
+  std::vector<real_t> sitepos_;  // (3, numatm_ext)
+  real_t cell_[9] = {}, invcl_[9] = {}, celllen_[3] = {}, volume_ = 0;
+  real_t stat_weight_system_ = 0, stat_weight_solute_ = 0;
+
+  // energies of the solutes of the frame
+  int maxdst_ = 0, slvmax_ = 0, tagslt_ = 0;
+  std::vector<int> tagpt_;          // (slvmax) molecules in the trajectory
+  std::vector<real_t> uvengy0_;     // (maxdst) self-energy
+  std::vector<real_t> uvengy_;      // (slvmax, maxdst) with each molecule
+  std::vector<char> skipcond_;      // (maxdst) solute outside the region
+  std::vector<real_t> flceng_;      // (numslv, maxdst) with each species
+  std::vector<int> flceng_stored_;  // (maxdst)
+  bool frame_arrays_ready_ = false;
+  bool pme_initialized_ = false;
+  real_t prevcl_[9] = {};
+
+  // histograms and sums
+  std::vector<int> insdst_;
+  std::vector<double> edens_, eself_, ecorr_, avediv_;
+  std::vector<real_t> slnuv_, aveuv_, minuv_, maxuv_;
+  Totals totals_{0, 0, 0, 0, 0};
+  bool warn_bin_firsttime_ = true;
+
+  // insertion
+  std::unique_ptr<Insertion> insertion_;
+  bool insertion_ready_ = false;
+  int insml_ = 0;
+  std::int64_t solute_hash_ = 0;
+  real_t usreal_ = 0;
+  bool permutation_ready_ = false;
+  bool debug_ = (std::getenv("ERMOD_DEBUG") != nullptr);
+};
+
+// -------------------------------------------------------------- set-up
+
+// setconf::iniparam and setconf::setparam
+void Erdst::setparam() {
+  std::string message;
+  const ParamStatus ps = load_ene_param("parameters_er", p_, message);
+  switch (static_cast<int>(ps)) {
+    case 0: break;
+    case 1: stop("parameters_er file does not exist");
+    case 2: stop("Unknown intprm");
+    case 3: stop("Unknown slttype");
+    case 4: stop("Unknown inscnd");
+    case 5: stop("Unknown inscfg");
+    case 6: stop("Unknown cltype");
+    case 7: stop("Unknown ljformat");
+    case 8: stop("Unknown ljswitch");
+    case 9: stop("Unknown insposition");
+    case 10: stop("Unknown insorigin");
+    case 11: stop("Unknown insorient");
+    case 12: stop("Unknown insstructure");
+    case 13:
+      std::fprintf(stderr, " parameters_er: %s\n", message.c_str());
+      stop("parameters_er cannot be read");
+    case 101: halt("set_ewa");
+    case 102: halt("set_prs");
+    case 103: halt("set_ins");
+    case 104: halt("set_reg");
+    case 105: halt("set_bug");
+    case 106: halt("set_str");
+    case 107: halt("set_slt");
+    default: stop("Unknown failure in reading parameters_er");
+  }
+
+  const SetupStatus ss = build_topology(".", p_, t_, message);
+  switch (static_cast<int>(ss)) {
+    case 0: break;
+    case 1:
+      std::fprintf(stderr, " %s\n", message.c_str());
+      stop("An input file is missing or cannot be read");
+    case 2: stop("something is wrong in setconf::setparam, numatm");
+    case 3: stop("Incorrect cmbrule");
+    case 101: halt("set_num");
+    case 102: halt("set_slt");
+    case 103: halt("set_bug");
+    case 104: halt("set_ins");
+    default: stop("Unknown failure in setting up the system");
+  }
+
+  sitepos_.assign(static_cast<std::size_t>(3) * t_.numatm_ext, real_t(0));
+
+  // the arrays that the kernels read
+  dev_create(t_.moltype);
+  dev_create(t_.numsite);
+  dev_create(t_.sluvid);
+  dev_create(t_.charge);
+  dev_create(t_.ljtype);
+  dev_create(t_.mol_begin_index);
+  dev_create(t_.mol_charge);
+  dev_create(t_.ljlensq_mat);
+  dev_create(t_.ljene_mat);
+  dev_to_device(t_.moltype);
+  dev_to_device(t_.numsite);
+  dev_to_device(t_.sluvid);
+  dev_to_device(t_.charge);
+  dev_to_device(t_.ljtype);
+  dev_to_device(t_.mol_begin_index);
+  dev_to_device(t_.mol_charge);
+  dev_to_device(t_.ljlensq_mat);
+  dev_to_device(t_.ljene_mat);
+}
+
+// engproc::enginit
+void Erdst::enginit() {
+  std::string message;
+  const MeshStatus ms = build_energy_mesh(".", p_, t_, m_, message);
+  switch (static_cast<int>(ms)) {
+    case 0: break;
+    case 1:
+      std::fprintf(stderr, " %s\n", message.c_str());
+      stop("parameters_er, EcdInfo or EcdMesh cannot be read");
+    case 401: halt("eng_typ");
+    case 402: halt("eng_num");
+    case 403: halt("eng_ins");
+    case 404: halt("eng_bug");
+    case 405: halt("eng_per");
+    case 406: halt("eng_eci");
+    case 407: halt("eng_pcr");
+    case 408: halt("eng_ecd");
+    case 409: halt("eng_siz");
+    case 410: halt("eng_ecm");
+    case 411: halt("eng_emf");
+    default: stop("Unknown failure in setting up the energy coordinate");
+  }
+
+  // the list of solute molecules is read by the kernels
+  dev_create(m_.sltlist);
+  dev_to_device(m_.sltlist);
+
+  edens_.assign(m_.ermax, 0.0);
+  eself_.assign(m_.esmax, 0.0);
+  if (p_.corrcal == YES) {
+    if (m_.ermax > p_.ermax_limit) warning("emax");
+    ecorr_.assign(static_cast<std::size_t>(m_.ermax) * m_.ermax, 0.0);
+    dev_create(ecorr_);
+  }
+  aveuv_.assign(static_cast<std::size_t>(p_.engdiv) * m_.numslv, real_t(0));
+  slnuv_.assign(m_.numslv, real_t(0));
+  avediv_.assign(static_cast<std::size_t>(p_.engdiv) * 2, 0.0);
+  const real_t infty = std::numeric_limits<real_t>::max();  // essentially equal to infinity
+  minuv_.assign(m_.numslv + 1, infty);
+  maxuv_.assign(m_.numslv + 1, -infty);
+  totals_.voffset = static_cast<double>(-infty);
+  totals_.voffset_initialized = 0;
+
+  engclear();
+
+  // flcuv.tt for a solution, progress.tt for a reference solvent
+  if (myrank_ == 0 && !progress_.open(".", p_)) stop("flcuv.tt or progress.tt cannot be created: it must not exist yet");
+}
+
+// ptinsrt::load_refstructure
+void Erdst::load_reference() {
+  std::string message;
+  const InsertStatus st = load_refstructure("RefInfo", p_, t_, m_.sltlist[0], ref_, message);
+  switch (static_cast<int>(st)) {
+    case 0: break;
+    case 1: stop("Unknown insorigin in set_solute_origin");
+    case 2: stop("Unknown insposition in set_shift_com");
+    case 3: stop("Unknown insorient in apply_orientation");
+    case 4:
+      std::fprintf(stderr, " %s\n", message.c_str());
+      stop("RefInfo cannot be read");
+    case 201: halt("ins_geo");
+    case 202: halt("ins_bug");
+    case 203: halt("ins_ref");
+    case 204: halt("ins_str");
+    case 301: halt("bst_zrw");
+    case 302: jacobi_failure();
+    default: stop("Unknown failure in the insertion of the solute");
+  }
+}
+
+// ------------------------------------------ a block of the trajectory
+
+// engproc::engclear
+void Erdst::engclear() {
+  if (p_.corrcal == YES) ermod_ecorr_clear(m_.ermax, dev(ecorr_));
+  clear_block(p_, m_, edens_.data(), eself_.data(), slnuv_.data(), totals_);
+}
+
+// engproc::engstore
+void Erdst::engstore(const int stnum) {
+  const bool several = (par::size() > 1);
+
+  // one offset of the self-energy for all processes
+  if (p_.wgtslf == YES && several) {
+    const double voffset_local = totals_.voffset;
+    totals_.voffset = par::allreduce_max(voffset_local);
+    // scale histograms according to the maximum voffset
+    const double scale = rescale_block(p_, m_, voffset_local, totals_.voffset_initialized != 0, totals_.voffset,
+                                       edens_.data(), eself_.data(), slnuv_.data(), totals_.engnorm);
+    if (p_.corrcal == YES) ermod_ecorr_multiply(m_.ermax, scale, dev(ecorr_));
+  }
+
+  // gather all information to process 0
+  if (several) {
+    par::reduce(&totals_.avslf, 1, par::Op::sum, 0);
+    par::reduce(&totals_.engnorm, 1, par::Op::sum, 0);
+    par::reduce(&totals_.engsmpl, 1, par::Op::sum, 0);
+    if (p_.selfcal == YES) par::reduce(eself_.data(), m_.esmax, par::Op::sum, 0);
+    if (soln()) par::reduce(slnuv_.data(), m_.numslv, par::Op::sum, 0);
+    par::reduce(edens_.data(), m_.ermax, par::Op::sum, 0);
+    if (p_.corrcal == YES) {
+      dev_to_host(ecorr_);
+      par::reduce(ecorr_.data(), m_.ermax * m_.ermax, par::Op::sum, 0);
+      dev_to_device(ecorr_);
+    }
+  }
+
+  // index for the division of the trajectory
+  const int division = stnum / (t_.maxcnf / p_.skpcnf / p_.engdiv);
+  if (division == p_.engdiv && several) {
+    par::reduce(minuv_.data(), m_.numslv + 1, par::Op::min, 0);
+    par::reduce(maxuv_.data(), m_.numslv + 1, par::Op::max, 0);
+  }
+
+  if (myrank_ != 0) return;
+  // data to be stored; only process 0 matters
+
+  if (p_.corrcal == YES) ermod_ecorr_divide(m_.ermax, totals_.engnorm, dev(ecorr_));
+  normalize_block(p_, m_, division, edens_.data(), eself_.data(), slnuv_.data(), aveuv_.data(), avediv_.data(),
+                  totals_);
+
+  // after the last block: aveuv.tt (solution only), weight_soln or
+  // weight_refs, uvrange.tt
+  if (division == p_.engdiv) {
+    if (!write_summary(".", p_, m_, aveuv_.data(), avediv_.data(), minuv_.data(), maxuv_.data()))
+      stop("aveuv.tt, weight_soln/weight_refs or uvrange.tt cannot be written");
+  }
+  // engsln.NN or engref.NN
+  if (!write_energy_distribution(".", p_, m_, division, edens_.data())) stop("engsln/engref cannot be written");
+  // corsln.NN or corref.NN
+  if (p_.corrcal == YES) {
+    dev_to_host(ecorr_);
+    if (!write_correlation(".", p_, m_, division, ecorr_.data())) stop("corsln/corref cannot be written");
+  }
+  // slfeng.NN
+  if (p_.selfcal == YES) {
+    if (!write_self_distribution(".", p_, m_, division, eself_.data())) stop("slfeng cannot be written");
+  }
+}
+
+// ------------------------------------------------------------ a frame
+
+// setconf::getconf_parallel: process 0 reads up to maxread
+// configurations and deals them out, one per process. Returns how many.
+int Erdst::getconf_parallel(const int maxread) {
+  // sites of solvent and solute in the trajectory; no test particle
+  int natom = 0;
+  for (int i = 0; i < t_.nummol; ++i)
+    if (t_.sluvid[i] == 0 || t_.sluvid[i] == 1) natom += t_.numsite[i];
+
+  if (!permutation_ready_) {
+    permutation_ready_ = true;
+    // PermIndex, if there is one
+    bool found = false;
+    std::string message;
+    const TrajStatus st = permutation_.load("PermIndex", natom, found, message);
+    if (found && myrank_ == 0) std::printf(" Reading permutation information\n");
+    if (!message.empty()) std::printf("%s\n", message.c_str());
+    std::fflush(stdout);
+    if (st != TrajStatus::ok) halt("set_pmt");
+  }
+
+  const int nread = std::min(nprocs_, maxread);
+  if (myrank_ >= nread) return nread;
+
+  std::vector<real_t> pos(static_cast<std::size_t>(3) * natom);
+  real_t cell[9] = {}, weight[1] = {0};
+  if (myrank_ == 0) {
+    std::vector<real_t> readpos(static_cast<std::size_t>(3) * natom);
+    real_t readcell[9] = {}, readweight[1] = {0};
+    for (int iproc = 1; iproc <= nread; ++iproc) {
+      // every skpcnf-th frame of HISTORY, with its weight
+      switch (static_cast<int>(system_.next(natom, readpos.data(), readcell, readweight[0]))) {
+        case 0: break;
+        case 501: halt("set_trj");
+        case 2: stop("SysWght cannot be opened");
+        default:
+          std::printf("  The weight file (SysWght) is ill formed or its length does not match with that of HISTORY\n");
+          stop("");
+      }
+      if (iproc != 1) {  // send the data to the other process
+        par::send(readpos.data(), 3 * natom, iproc - 1, tag_coord);
+        par::send(readcell, 9, iproc - 1, tag_cell);
+        par::send(readweight, 1, iproc - 1, tag_weight);
+      } else {  // process 0 uses the data as read
+        pos = readpos;
+        for (int q = 0; q < 9; ++q) cell[q] = readcell[q];
+        weight[0] = readweight[0];
+      }
+    }
+  } else {
+    par::recv(pos.data(), 3 * natom, 0, tag_coord);
+    par::recv(cell, 9, 0, tag_cell);
+    par::recv(weight, 1, 0, tag_weight);
+  }
+
+  // into the order of the program
+  permutation_.apply(natom, pos.data(), sitepos_.data());
+  for (int q = 0; q < 9; ++q) cell_[q] = cell[q];
+  stat_weight_system_ = weight[0];
+  return nread;
+}
+
+// realcal::realcal_prepare
+void Erdst::realcal_prepare() {
+  int n_rotated = 0, n_wrapped = 0;
+  const int ierr = ermod_real_prepare(p_.boxshp, t_.numatm_ext, sitepos_.data(), cell_, p_.elecut, p_.lwljcut,
+                                      p_.upljcut, p_.screen, p_.ljswitch, &n_rotated, &n_wrapped);
+  for (int i = 0; i < n_rotated; ++i) warning("cell");
+  for (int i = 0; i < n_wrapped; ++i) warning("cel2");
+  if (ierr != 0)
+    stop("One of axis in periodic cell is too small. This is either the box is too small compared to the cell, "
+         "or the periodic cell is too skewed.");
+}
+
+// engproc::check_mol_configuration
+bool Erdst::check_mol_configuration() {
+  bool out_of_range = false;
+  const InsertStatus st =
+      ermod::check_mol_configuration(p_, t_, ref_, tagslt_, sitepos_.data(), invcl_, celllen_, out_of_range);
+  switch (static_cast<int>(st)) {
+    case 0: break;
+    case 2: stop("Unknown insposition in check_mol_configuration");
+    case 4: stop("Unknown insstructure in check_mol_configuration");
+    case 201: halt("eng_slb");
+    case 301: halt("bst_zrw");
+    case 302: jacobi_failure();
+    default: halt("eng_bug");
+  }
+  return out_of_range;
+}
+
+// engproc::engconst
+void Erdst::engconst(const int stnum) {
+  if (!par::active_begin(nactive_)) stop("failed @ mpi_init_active_group");
+
+  switch (check_sluvid(p_, t_)) {
+    case AccumulateStatus::ok: break;
+    case AccumulateStatus::eng_par: halt("eng_par");
+    default: halt("eng_bug");
+  }
+
+  // for soln: maxdst is number of solute molecules
+  // for refs: maxdst is number of insertions
+  maxdst_ = soln() ? m_.numslt : p_.maxins;
+
+  // the particles that exist in the trajectory (not a test particle)
+  std::vector<int> tplst(t_.nummol);
+  slvmax_ = physical_molecules(t_, tplst.data());
+  if (!frame_arrays_ready_) {
+    tagpt_.assign(slvmax_, 0);
+    uvengy0_.assign(maxdst_, real_t(0));
+    uvengy_.assign(static_cast<std::size_t>(slvmax_) * maxdst_, real_t(0));
+    skipcond_.assign(maxdst_, 0);
+    insdst_.assign(m_.ermax, 0);
+    dev_create(tagpt_);
+    dev_create(uvengy_);
+    dev_create(insdst_);
+    frame_arrays_ready_ = true;
+  }
+  for (int k = 0; k < slvmax_; ++k) tagpt_[k] = tplst[k];
+  dev_to_device(tagpt_);
+
+  flceng_stored_.assign(maxdst_, 0);
+  flceng_.assign(static_cast<std::size_t>(m_.numslv) * maxdst_, real_t(0));
+
+  if (myrank_ < nactive_) {
+    // geometry of the cell; reciprocal space: grid and charges
+    cell_geometry(cell_, invcl_, celllen_, volume_);
+    if (pme()) {
+      if (!pme_initialized_) {
+        const int nslot = soln() ? m_.numslt : p_.maxins;
+        if (ermod_recp_init(p_.splodr, p_.ms1max, p_.ms2max, p_.ms3max, nslot, t_.nummol, slvmax_, tagpt_.data(),
+                            t_.numsite.data()) != 0)
+          stop("recpcal_init: unsupported spline order");
+      }
+      // the Green function is made again only when the cell differs
+      bool cell_changed = false;
+      for (int q = 0; q < 9; ++q) cell_changed = cell_changed || (prevcl_[q] != cell_[q]);
+      if (!pme_initialized_ || cell_changed) {
+        if (p_.cltype == EL_PME) {
+          ermod_recp_spline_greenfunc(invcl_, volume_, p_.screen);
+        } else {
+          const int ierr = ermod_recp_pppm_greenfunc(invcl_, cell_, volume_, p_.screen);
+          if (ierr == 1) stop("cannot set range of m vectors for the Green function correctly");
+          if (ierr != 0) stop("interpolation order for PPPM must be even");
+        }
+      }
+      for (int q = 0; q < 9; ++q) prevcl_[q] = cell_[q];
+      pme_initialized_ = true;
+
+      if (ermod_recp_prepare_solvent(slvmax_, tagpt_.data(), t_.numsite.data(), t_.mol_begin_index.data(),
+                                     sitepos_.data(), invcl_) != 0)
+        halt("rcp_cns");
+    }
+
+    ermod_uvengy_clear(slvmax_, maxdst_, dev(uvengy_));
+    if (soln()) {
+      get_uv_energy_soln();
+      dev_to_host(uvengy_);
+      for (int cnt = 1; cnt <= maxdst_; ++cnt) {
+        if (skipcond_[cnt - 1]) continue;
+        // the solute molecule whose energies are added: it is the one
+        // left out among the molecules it interacts with
+        tagslt_ = m_.sltlist[cnt - 1];
+        update_histogram(cnt);
+      }
+    } else {
+      get_uv_energy_refs(stnum);
+      dev_to_host(uvengy_);
+      for (int cnt = 1; cnt <= maxdst_; ++cnt) update_histogram(cnt);
+    }
+
+    if (soln()) {
+      // flcuv.tt: the energies of every active process, on process 0
+      const std::size_t na = static_cast<std::size_t>(nactive_);
+      std::vector<int> stored_g(maxdst_ * na, 0);
+      std::vector<real_t> flceng_g(flceng_.size() * na, real_t(0));
+      par::gather_active(flceng_stored_.data(), maxdst_, stored_g.data());
+      par::gather_active(flceng_.data(), m_.numslv * maxdst_, flceng_g.data());
+      if (myrank_ == 0) {
+        for (int irank = 1; irank <= nactive_; ++irank)
+          for (int cnt = 1; cnt <= maxdst_; ++cnt)
+            if (stored_g[(cnt - 1) + maxdst_ * static_cast<std::size_t>(irank - 1)] != 0)
+              progress_.write_energies(maxdst_, cnt, (stnum + irank - 1) * p_.skpcnf, m_.numslv,
+                                &flceng_g[static_cast<std::size_t>(m_.numslv) *
+                                          ((cnt - 1) + maxdst_ * static_cast<std::size_t>(irank - 1))]);
+      }
+    } else if (myrank_ == 0) {
+      // progress.tt
+      std::vector<int> steps_done(nactive_);
+      for (int irank = 1; irank <= nactive_; ++irank) steps_done[irank - 1] = (stnum + irank - 1) * p_.skpcnf;
+      progress_.write_steps(nactive_, steps_done.data());
+    }
+    if (myrank_ == 0) progress_.flush();
+  }
+
+  par::active_end();
+}
+
+// engproc::get_uv_energy_soln
+void Erdst::get_uv_energy_soln() {
+  for (auto& s : skipcond_) s = 0;
+  const bool do_recp = pme() && !t_.solute_charge_is_zero;
+  const int ismax = t_.numsite[m_.sltlist[0] - 1];
+
+  // real space and, when applicable, reciprocal space for every solute
+  // molecule at once
+  if (pme()) {
+    realcal_prepare();
+    ermod_real_energy_soln(maxdst_, slvmax_, ismax, t_.nummol, t_.numatm, t_.ljtype_max, dev(m_.sltlist),
+                           dev(tagpt_), dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
+                           dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
+    if (do_recp) {
+      ermod_recp_prepare_solute_soln(maxdst_, m_.sltlist.data(), t_.numsite.data(), t_.mol_begin_index.data(),
+                                     sitepos_.data(), invcl_, t_.numatm, dev(t_.mol_begin_index), dev(t_.charge));
+      if (ermod_recp_energy_soln(maxdst_, slvmax_, t_.numatm, tagpt_.data(), dev(m_.sltlist), dev(tagpt_),
+                                 dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.charge), dev(uvengy_)) != 0)
+        halt("rcp_cns");
+      ermod_residual_ene_soln(maxdst_, slvmax_, t_.nummol, p_.screen, volume_, dev(m_.sltlist), dev(tagpt_),
+                              dev(t_.mol_charge), dev(uvengy_));
+    }
+  }
+
+  for (int cnt = 1; cnt <= maxdst_; ++cnt) {
+    tagslt_ = m_.sltlist[cnt - 1];
+    stat_weight_solute_ = real_t(1);
+    skipcond_[cnt - 1] = check_mol_configuration() ? 1 : 0;
+    if (skipcond_[cnt - 1]) continue;
+
+    realcal_prepare();
+
+    real_t uvrecp = 0;
+    if (pme()) {
+      if (do_recp) uvrecp = ermod_recp_self_energy(cnt);
+    } else {
+      if (p_.cltype != EL_COULOMB) stop("cannot happen: realcal_bare is called only when cltype is 'bare coulomb'.");
+      ermod_real_energy_bare(tagslt_, cnt, slvmax_, t_.numsite[tagslt_ - 1], t_.nummol, t_.numatm, t_.ljtype_max,
+                             dev(tagpt_), dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
+                             dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
+    }
+
+    // self-energy of the solute
+    real_t pairep = 0;
+    const int first = t_.mol_begin_index[tagslt_ - 1];
+    if (p_.cltype != EL_COULOMB) pairep = ermod_real_self_energy(first, t_.numsite[tagslt_ - 1], &t_.charge[first - 1]);
+    const real_t residual = real_t(0) + residual_self_energy(p_, t_, tagslt_, volume_);
+    uvengy0_[cnt - 1] = uvrecp + pairep + residual;
+  }
+}
+
+// engproc::get_uv_energy_refs
+void Erdst::get_uv_energy_refs(const int stnum) {
+  if (!insertion_ready_) {
+    instslt_init();
+    insertion_ready_ = true;
+  }
+
+  // determine / pick solute structure
+  tagslt_ = m_.sltlist[0];
+  for (int cnt = 1; cnt <= maxdst_; ++cnt) instslt_proc(cnt);
+  if (stnum == t_.maxcnf / p_.skpcnf) {
+    // closing the file for coordinate of flexible solute
+    if (p_.slttype == SLT_REFS_FLEX && myrank_ == 0) solute_.close();
+  }
+
+  // at this moment all coordinates in the system are determined
+  realcal_prepare();
+
+  const bool do_recp = pme() && !t_.solute_charge_is_zero;
+  const int nsite = t_.numsite[tagslt_ - 1];
+
+  if (pme()) {
+    ermod_real_energy_refs(0, tagslt_, maxdst_, slvmax_, nsite, t_.nummol, t_.numatm, t_.ljtype_max,
+                           dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
+                           dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
+    if (do_recp) {
+      ermod_recp_prepare_solute_refs(tagslt_, maxdst_, t_.numsite.data(), t_.mol_begin_index.data(), sitepos_.data(),
+                                     invcl_, t_.numatm, dev(t_.mol_begin_index), dev(t_.charge));
+      if (t_.sluvid[tagslt_ - 1] == 0) stop("");
+      if (ermod_recp_energy_refs(maxdst_, slvmax_, t_.numatm, dev(t_.mol_begin_index), dev(t_.numsite),
+                                 dev(t_.charge), dev(uvengy_)) != 0)
+        halt("rcp_cns");
+      ermod_residual_ene_refs(tagslt_, maxdst_, slvmax_, t_.nummol, p_.screen, volume_, dev(t_.mol_charge),
+                              dev(uvengy_));
+    }
+  } else {
+    if (p_.cltype != EL_COULOMB) stop("cannot happen: realcal_bare is called only when cltype is 'bare coulomb'.");
+    ermod_real_energy_refs(1, tagslt_, maxdst_, slvmax_, nsite, t_.nummol, t_.numatm, t_.ljtype_max,
+                           dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
+                           dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
+  }
+
+  const int first = t_.mol_begin_index[tagslt_ - 1];
+  for (int cnt = 1; cnt <= maxdst_; ++cnt) {
+    const real_t uvrecp = do_recp ? ermod_recp_self_energy(cnt) : real_t(0);
+
+    // self-energy of the solute: it does not change with the position
+    // and orientation of the insertion, so it is used again when the
+    // structure is the same
+    real_t pairep = 0;
+    const std::int64_t hash =
+        coordinate_hash(&sitepos_[static_cast<std::size_t>(3) * (first - 1 + (cnt - 1) * nsite)], nsite * 3);
+    const bool reused = (hash == solute_hash_ || (p_.slttype == SLT_REFS_RIGID && solute_hash_ != 0));
+    if (reused) {
+      pairep = usreal_;
+    } else {
+      if (p_.cltype != EL_COULOMB)
+        pairep = ermod_real_self_energy(first + (cnt - 1) * nsite, nsite, &t_.charge[first - 1]);
+      usreal_ = pairep;
+    }
+    solute_hash_ = hash;
+    const real_t residual = real_t(0) + residual_self_energy(p_, t_, tagslt_, volume_);
+    uvengy0_[cnt - 1] = uvrecp + pairep + residual;
+    // with the environment variable ERMOD_DEBUG set: the terms of the
+    // self-energy of every insertion
+    if (debug_)
+      std::fprintf(stderr, "DBG%6d%6d%6d %c%17.9E%17.9E%17.9E%17.9E%17.9E\n", myrank_, stnum, cnt, reused ? 'T' : 'F',
+                   static_cast<double>(uvrecp), static_cast<double>(pairep), static_cast<double>(residual),
+                   static_cast<double>(uvengy0_[cnt - 1]), static_cast<double>(stat_weight_solute_));
+  }
+}
+
+// engproc::update_histogram
+void Erdst::update_histogram(const int cnt) {
+  double engnmfc = 0;
+  int where_pti = -1, top_pti = -1;
+  real_t where_engval = 0, top_engval = 0;
+  flceng_stored_[cnt - 1] = 1;
+
+  const AccumulateStatus st = ermod::update_histogram(
+      p_, t_, m_, stat_weight_system_, stat_weight_solute_, volume_, uvengy0_[cnt - 1],
+      &uvengy_[static_cast<std::size_t>(slvmax_) * (cnt - 1)], slvmax_, tagpt_.data(), tagslt_, insdst_.data(),
+      &flceng_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)], slnuv_.data(), minuv_.data(), maxuv_.data(),
+      edens_.data(), eself_.data(), totals_, engnmfc, where_pti, where_engval, top_pti, top_engval);
+
+  auto show = [](const real_t engval, const int pti) {
+    std::printf("  energy of %s for %s-th species\n", fortran::G(static_cast<double>(engval), 12, 4).c_str(),
+                fortran::I(pti, 3).c_str());
+  };
+  switch (st) {
+    case AccumulateStatus::ok: break;
+    case AccumulateStatus::unknown_wgtslf: stop("Unknown wgtslf");
+    case AccumulateStatus::eng_min:
+      show(where_engval, where_pti);
+      halt("eng_min");
+    case AccumulateStatus::eng_sft:
+      show(where_engval, where_pti);
+      halt("eng_sft");
+    case AccumulateStatus::eng_cns: halt("eng_cns");
+    default: halt("eng_bug");
+  }
+
+  // warning if the energy exceeds the maximum binning region and pecore = 0
+  if (top_pti >= 0 && warn_bin_firsttime_) {
+    show(top_engval, top_pti);
+    warning("mbin");
+    warn_bin_firsttime_ = false;
+  }
+
+  if (p_.corrcal == YES) {
+    // ecorr(iduvp, iduv) += engnmfc * insdst(iduv) * insdst(iduvp)
+    dev_to_device(insdst_);
+    ermod_ecorr_update(m_.ermax, engnmfc, dev(insdst_), dev(ecorr_));
+  }
+}
+
+// --------------------------------------------- insertion of the solute
+
+// ptinsrt::instslt('init'), urand_init and getsolute('init')
+void Erdst::instslt_init() {
+  // the solute to insert is the last molecule of the system
+  if (m_.numslt != 1 || m_.sltlist[0] != t_.nummol) halt("ins_set");
+  insml_ = m_.sltlist[0];
+
+  // random numbers of the insertion: every process takes the seed of
+  // process 0 and its own stream
+  std::int64_t seed = p_.iseed;
+  if (p_.iseed == 0)
+    seed = static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+  if (par::size() > 1) {
+    if (myrank_ != 0) seed = 0;
+    seed = par::allreduce_sum_active(seed);
+  }
+  insertion_ = std::make_unique<Insertion>(p_, t_, ref_, insml_);
+  insertion_->seed(seed, myrank_);
+
+  // the file for the coordinates of a flexible solute
+  if (p_.slttype == SLT_REFS_FLEX && myrank_ == 0) {
+    switch (static_cast<int>(solute_.open())) {
+      case 0: break;
+      case 2: stop("SltWght cannot be opened");
+      default: stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
+    }
+  }
+}
+
+// ptinsrt::getsolute('proc'): the next structure of a flexible solute
+// and its weight, read on process 0 for every active process
+void Erdst::getsolute(const int insml) {
+  if (myrank_ >= nactive_) halt("ins_bug");
+  const int stmax = t_.numsite[insml - 1];
+  std::vector<real_t> crd(static_cast<std::size_t>(3) * stmax);
+  real_t wgt[1] = {0};
+
+  if (myrank_ == 0) {
+    if (static_cast<std::size_t>(3) * stmax != t_.bfcoord.size()) halt("ins_siz");
+    std::vector<real_t> psite(static_cast<std::size_t>(3) * stmax);
+    real_t weight[1] = {0};
+    for (int iproc = 1; iproc <= nactive_; ++iproc) {
+      switch (static_cast<int>(solute_.next(stmax, psite.data(), weight[0]))) {
+        case 0: break;
+        case 1: stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
+        case 4: stop("Unknown insstructure in getsolute");
+        case 205: halt("ins_siz");
+        case 301: halt("bst_zrw");
+        case 302: jacobi_failure();
+        case 502:
+          std::printf("  The weight file (SltWght) is ill-formed\n");
+          stop("");
+        default: stop("Failed to reload solute trajectory");
+      }
+      if (iproc != 1) {
+        par::send(psite.data(), 3 * stmax, iproc - 1, tag_sltcrd);
+        par::send(weight, 1, iproc - 1, tag_sltwgt);
+      } else {
+        crd = psite;
+        wgt[0] = weight[0];
+      }
+    }
+  } else {
+    par::recv(crd.data(), 3 * stmax, 0, tag_sltcrd);
+    par::recv(wgt, 1, 0, tag_sltwgt);
+  }
+
+  for (std::size_t q = 0; q < crd.size(); ++q) t_.bfcoord[q] = crd[q];
+  stat_weight_solute_ = wgt[0];
+}
+
+// ptinsrt::instslt('proc')
+void Erdst::instslt_proc(const int cnt) {
+  if (p_.slttype == SLT_REFS_FLEX) {
+    // the configuration and structure-specific weight of a flexible solute
+    getsolute(insml_);
+  } else {
+    stat_weight_solute_ = real_t(1);
+  }
+
+  // origin, position and orientation of the solute
+  if (!insertion_) halt("ins_bug");
+  const int st = static_cast<int>(insertion_->place(cnt, t_.bfcoord.data(), sitepos_.data(), cell_, celllen_,
+                                                    stat_weight_solute_, myrank_ == 0));
+  switch (st) {
+    case 0: break;
+    case 1: stop("Unknown insorigin in set_solute_origin");
+    case 2: stop("Unknown insposition in set_shift_com");
+    case 3: stop("Unknown insorient in apply_orientation");
+    case 4: stop("RefInfo cannot be read");
+    case 201: halt("ins_geo");
+    case 202: halt("ins_bug");
+    case 203: halt("ins_ref");
+    case 204: halt("ins_str");
+    case 301: halt("bst_zrw");
+    case 302: jacobi_failure();
+    default: stop("Unknown failure in the insertion of the solute");
+  }
+}
+
+// ---------------------------------------------------- the main program
+
+void Erdst::run() {
+  myrank_ = par::rank();
+  nprocs_ = par::size();
+
+  // Kokkos: with several processes on one node, each takes the GPU
+  // numbered by its rank within the node
+  ermod_kokkos_initialize(par::local_rank(), myrank_ == 0 ? 1 : 0);
+  if (ermod_kokkos_real_size() != static_cast<int>(sizeof(real_t))) {
+    std::printf(" Kokkos: the parts of the program were built with different precision\n");
+    stop("failed @ kokkos_start");
+  }
+  if (const int ierr = ermod_kokkos_selftest(); ierr != 0) {
+    std::printf(ierr == 2 ? " Kokkos: failed to start\n" : " Kokkos: the test kernel returned a wrong result\n");
+    stop("failed @ kokkos_start");
+  }
+
+  if (myrank_ == 0) {
+    std::printf(" ERmod %s, Copyright (C) 2000- ERmod-OpenACC authors \n", ERMOD_VERSION);
+    std::printf(" ERmod comes with ABSOLUTELY NO WARRANTY.\n");
+    std::printf(" This is free software, and you can redistribute it\n");
+    std::printf(" and/or modify it under certain conditions.\n");
+    std::printf(" See LICENSE file for details.\n");
+    std::fflush(stdout);
+    vmd_plugins_load();
+    if (system_.open("HISTORY") != TrajStatus::ok) stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
+  }
+
+  setparam();
+  enginit();
+  if (p_.insorigin == INSORG_REFSTR || p_.insstructure == INSSTR_RMSD) load_reference();
+
+  int stnum = 0;
+  const int frames_per_div = t_.maxcnf / p_.skpcnf / p_.engdiv;
+  if (frames_per_div <= 0) halt("eng_par");
+
+  for (int idiv = 1; idiv <= p_.engdiv; ++idiv) {
+    engclear();
+    for (int iframe = 1; iframe <= frames_per_div; iframe += nprocs_) {
+      const int nread = getconf_parallel(frames_per_div - iframe + 1);
+      nactive_ = nread;
+      engconst(stnum + myrank_ + 1);
+      stnum += nread;
+    }
+    engstore(stnum);
+  }
+
+  if (myrank_ == 0) {
+    progress_.close();
+    solute_.close();
+    system_.close();
+    vmd_plugins_unload();
+  }
+  std::fflush(stdout);
+  ermod_kokkos_finalize();
+}
+
+}  // namespace
+
+int main() {
+  par::init();
+  {
+    Erdst erdst;
+    erdst.run();
+  }
+  par::finalize();
+  return 0;
+}

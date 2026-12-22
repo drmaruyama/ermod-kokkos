@@ -1,0 +1,84 @@
+// -*- C++ -*-
+// ERmod - Energy Representation Module
+// Copyright (C) 2000- The ERmod authors
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+
+// Common definitions for the Kokkos side of erdst.
+//
+// Every kernel should include this header and use
+// the aliases below, so that precision and array layout are decided in
+// one place only.
+
+#ifndef ERMOD_KOKKOS_HPP
+#define ERMOD_KOKKOS_HPP
+
+#include <Kokkos_Core.hpp>
+
+#include "real.hpp"  // ermod::real_t, the working precision (host/)
+
+namespace ermod {
+
+using ExecSpace = Kokkos::DefaultExecutionSpace;
+using MemSpace  = ExecSpace::memory_space;
+using HostSpace = Kokkos::HostSpace;
+
+// Fortran arrays are column-major, so every view that mirrors a Fortran
+// array is LayoutLeft, on the host and on the device alike: a(i, j) in
+// Fortran is then a(i - 1, j - 1) here with no reordering of the data.
+template <class DataType>
+using DeviceView = Kokkos::View<DataType, Kokkos::LayoutLeft, MemSpace>;
+
+// Non-owning view of memory that belongs to Fortran. Build one from the
+// pointer and the extents passed through a bind(C) interface, then
+// Kokkos::deep_copy it to or from a DeviceView.
+template <class DataType>
+using FortranView = Kokkos::View<DataType, Kokkos::LayoutLeft, HostSpace,
+                                 Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+// Non-owning view of a Fortran array's counterpart in the memory of
+// the default execution space (device_data.cpp). Fortran passes its
+// address (dev_ptr) and the kernels work on it in place. In a CPU-only
+// build that address is the Fortran array itself.
+template <class DataType>
+using ResidentView = Kokkos::View<DataType, Kokkos::LayoutLeft, MemSpace,
+                                  Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+// Release every FFT plan that is still alive (fft.cpp). Called before
+// Kokkos is finalized.
+void fft_destroy_all();
+
+// Release the device scratch arrays of the reciprocal-space kernels
+// (recpcal.cpp) and the reciprocal-space object with its grids
+// (reciprocal.cpp). Called before Kokkos is finalized.
+void recpcal_release();
+void reciprocal_release();
+
+// Release the real-space object with its coordinates (realspace.cpp).
+// Called before Kokkos is finalized.
+void realspace_release();
+
+// Release the device copies of the Fortran arrays (device_data.cpp).
+// Called before Kokkos is finalized.
+void device_data_release();
+
+}  // namespace ermod
+
+// Entry points for the main program. The kernels are declared next to
+// their definitions (realcal.cpp, ...).
+extern "C" {
+void ermod_kokkos_initialize(int device_id, int verbose);
+void ermod_kokkos_finalize();
+int ermod_kokkos_selftest();
+int ermod_kokkos_real_size();
+}
+
+#endif  // ERMOD_KOKKOS_HPP

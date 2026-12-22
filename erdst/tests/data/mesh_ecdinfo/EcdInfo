@@ -1,0 +1,3 @@
+# species eclbin ecfbin ec0bin finfac ecdmin ecfmns ecdcen eccore ecdmax pecore
+0  0.1   0.004  0.0004  5.0  -30.0  -0.4  0.0  10.0
+2  0.05  0.002  0.0002  10.0  -15.0  -0.2  0.0  30.0  1.0e10  50

@@ -1,0 +1,16 @@
+REMARK reference structure for the insertion test
+ATOM      1 O    WAT A   1       3.100   4.200   5.300  1.00  0.00
+ATOM      2 H1   WAT A   1       3.900   4.600   5.000  1.00  0.00
+ATOM      3 H2   WAT A   1       2.600   4.900   5.700  1.00  0.00
+ATOM      4 O    WAT A   2       8.400   2.000   9.100  1.00  0.00
+ATOM      5 H1   WAT A   2       8.900   2.800   9.400  1.00  0.00
+ATOM      6 H2   WAT A   2       7.700   2.300   8.600  1.00  0.00
+ATOM      7 O    WAT A   3       5.500   9.300   2.200  1.00  0.00
+ATOM      8 H1   WAT A   3       5.900  10.100   2.600  1.00  0.00
+ATOM      9 H2   WAT A   3       6.100   8.800   1.700  1.00  0.00
+REMARK end of the water molecules
+ATOM     10 C1   SLT A   5       6.000   6.000   6.000  1.00  0.00
+ATOM     11 O1   SLT A   5       7.210   6.150   5.920  1.00  0.00
+ATOM     12 N1   SLT A   5       5.380   7.170   6.240  1.00  0.00
+ATOM     13 CL   SLT A   5       5.290   4.950   7.120  1.00  0.00
+REMARK end of the reference structure

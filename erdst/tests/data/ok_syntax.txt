@@ -1,0 +1,26 @@
+! Forms of namelist input: another group first, names in any case,
+! values separated by blanks, d exponents, empty items, repeat counts,
+! array elements and sections, logicals, both string delimiters.
+&hist
+      eclbin = 5.0e-2, ecfbin = 2.0e-3
+/
+
+&ENE_PARAM
+  ISEED = 12345
+  SltType = 2 , CLTYPE=2
+  elecut = 11 upljcut=1.05d1, lwljcut = 9.5E0   ! a comment after values
+  screen = .35
+  ms1max = 48, ms2max = 54
+  ms3max = 60
+
+  hostspec = 1, 2, , 4
+  hostspec(7:8) = 2*3
+  refspec(5) = 2
+  refspec(10:12) = 1, , 3
+  force_calculation = .TRUE.
+  zero_solute_charge = T
+  scrtype = "distance"
+  inptemp = 2.9815d2
+  maxins = 50
+  ewtoler = 1e-6
+/

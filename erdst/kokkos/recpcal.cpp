@@ -1,0 +1,314 @@
+// -*- C++ -*-
+// ERmod - Energy Representation Module
+// Copyright (C) 2000- The ERmod authors
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+
+// Reciprocal-space part of PME (the GPU kernels of recpcal.F90).
+//
+// For each solute configuration ("slot" cnt: a solute molecule in the
+// solution system, an insertion trial in the reference solvent):
+//
+//   1. spread the solute charges onto the grid cnvslt(:,:,:,cnt)
+//   2. FFT to reciprocal space (rcpslt)
+//   3. sum the solute's reciprocal self-energy
+//   4. multiply by the Green's function engfac
+//   5. FFT back: cnvslt(:,:,:,cnt) now holds the potential of the solute
+//
+// (ermod_recpcal_solute_grid), and afterwards the potential is gathered
+// at the solvent sites to give the energies (ermod_recpcal_energy_*).
+//
+// As in realcal.cpp, the arrays are the Fortran arrays resident on the
+// device, used in place. Grid indices are 0-based on both sides, since
+// the Fortran arrays are declared with lower bound 0.
+//
+//   cnvslt (ms1, ms2, ms3, number of slots)    charge / potential grids
+//   rcpslt (ms1/2 + 1, ms2, ms3)  complex      one grid in reciprocal space
+//   engfac (ms1/2 + 1, ms2, ms3)               Green's function
+//   splslv (splodr, 3, sites)                  spline weights of the solvent
+//   grdslv (3, sites)                          grid point of each solvent site
+//   slvtag (nummol)   first entry of a molecule in splslv/grdslv (1-based)
+
+#include "ermod_kokkos.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <string>
+
+namespace {
+
+using ermod::real_t;
+using ermod::ResidentView;
+using complex_t = Kokkos::complex<real_t>;
+
+// x modulo m, in 0 .. m-1 also for negative x (Fortran's modulo)
+KOKKOS_INLINE_FUNCTION int wrap(const int x, const int m) {
+  const int r = x % m;
+  return r < 0 ? r + m : r;
+}
+
+struct GridSize {
+  int splodr;         // spline order
+  int ms1, ms2, ms3;  // grid points along the three axes
+};
+
+// Energy of the solvent sites in the potential grids; one thread per
+// (slot, solvent molecule), each the only writer of its uvengy element.
+//   tagpt given     : solvent molecule tagpt(k), skipped when it is the
+//                     solute of the slot, sltlist(cnt)
+//   tagpt not given : solvent molecule k
+void gather_energy(const char* label, const GridSize& g, const int maxdst,
+                   const int slvmax, const int nummol, const int numatm,
+                   const int nsplsite, const int* sltlist_p,
+                   const int* tagpt_p, const int* mol_begin_index_p,
+                   const int* numsite_p, const int* slvtag_p,
+                   const real_t* charge_p, const real_t* splslv_p,
+                   const int* grdslv_p, const real_t* cnvslt_p,
+                   real_t* uvengy_p) {
+  if (maxdst <= 0 || slvmax <= 0) return;
+  if (static_cast<std::int64_t>(maxdst) * slvmax >
+      std::numeric_limits<int>::max())
+    Kokkos::abort("ermod recpcal: too many solute-solvent pairs for one kernel");
+
+  const bool use_lists = (tagpt_p != nullptr);
+  const int splodr = g.splodr, ms1 = g.ms1, ms2 = g.ms2, ms3 = g.ms3;
+
+  const ResidentView<const int*> sltlist(sltlist_p, use_lists ? maxdst : 0);
+  const ResidentView<const int*> tagpt(tagpt_p, use_lists ? slvmax : 0);
+  const ResidentView<const int*> mol_begin_index(mol_begin_index_p, nummol + 1);
+  const ResidentView<const int*> numsite(numsite_p, nummol);
+  const ResidentView<const int*> slvtag(slvtag_p, nummol);
+  const ResidentView<const real_t*> charge(charge_p, numatm);
+  const ResidentView<const real_t***> splslv(splslv_p, splodr, 3, nsplsite);
+  const ResidentView<const int**> grdslv(grdslv_p, 3, nsplsite);
+  const ResidentView<const real_t****> cnvslt(cnvslt_p, ms1, ms2, ms3, maxdst);
+  const ResidentView<real_t**> uvengy(uvengy_p, slvmax, maxdst);
+
+  Kokkos::parallel_for(
+      label, Kokkos::RangePolicy<ermod::ExecSpace>(0, maxdst * slvmax),
+      KOKKOS_LAMBDA(const int idx) {
+        const int cnt = idx / slvmax;
+        const int k = idx - cnt * slvmax;
+        const int i = use_lists ? tagpt(k) : k + 1;
+        if (use_lists && i == sltlist(cnt)) return;
+
+        const int svi = slvtag(i - 1);  // validated by the caller
+        const int stmax = numsite(i - 1);
+        const int ati0 = mol_begin_index(i - 1) - 1;
+
+        real_t pairep = 0;
+        for (int sid = 0; sid < stmax; ++sid) {
+          const int ptrnk = svi - 1 + sid;
+          const real_t chr = charge(ati0 + sid);
+          const int grid1 = grdslv(0, ptrnk);
+          for (int cg3 = 0; cg3 < splodr; ++cg3) {
+            const real_t fac1 = chr * splslv(cg3, 2, ptrnk);
+            const int rc3 = wrap(grdslv(2, ptrnk) - cg3, ms3);
+            for (int cg2 = 0; cg2 < splodr; ++cg2) {
+              const real_t fac2 = fac1 * splslv(cg2, 1, ptrnk);
+              const int rc2 = wrap(grdslv(1, ptrnk) - cg2, ms2);
+              for (int cg1 = 0; cg1 < splodr; ++cg1) {
+                const real_t fac3 = fac2 * splslv(cg1, 0, ptrnk);
+                const int rc1 = wrap(grid1 - cg1, ms1);
+                pairep = pairep + fac3 * cnvslt(rc1, rc2, rc3, cnt);
+              }
+            }
+          }
+        }
+        uvengy(k, cnt) = uvengy(k, cnt) + pairep;
+      });
+
+  // Fortran expects the result when the call returns
+  Kokkos::fence(label);
+}
+
+// Device copies of the solute's spline weights and grid points, which
+// are computed on the host for every slot. Kept between calls so
+// that they are allocated once; released with the FFT plans.
+struct SoluteScratch {
+  ermod::DeviceView<real_t***> splval;
+  ermod::DeviceView<int**> grdval;
+};
+SoluteScratch& solute_scratch() {
+  static SoluteScratch s;
+  return s;
+}
+
+}  // namespace
+
+namespace ermod {
+
+void recpcal_release() { solute_scratch() = SoluteScratch(); }
+
+}  // namespace ermod
+
+extern "C" {
+
+// from fft.cpp
+void ermod_fft_r2c(void* handle, ermod::real_t* in, void* out);
+void ermod_fft_c2r(void* handle, void* in, ermod::real_t* out);
+
+// Set the grids of slots 1..maxdst to zero.
+void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst,
+                               ermod::real_t* cnvslt_p) {
+  if (maxdst <= 0) return;
+  const ResidentView<real_t****> cnvslt(cnvslt_p, ms1, ms2, ms3, maxdst);
+  Kokkos::deep_copy(ermod::ExecSpace(), cnvslt, real_t(0));
+  Kokkos::fence("ermod::recpcal_clear_grids");
+}
+
+// Steps 1 to 5 above for slot cnt (1-based), whose grid must be zero on
+// entry. Returns the reciprocal self-energy of the solute.
+//
+//   tagslt          solute molecule; its charges are charge(first site ...)
+//   stmax           number of sites of the solute
+//   splval (splodr, 3, stmax), grdval (3, stmax)
+//                   spline weights and grid points of the solute sites,
+//                   on the HOST (computed there just before the call)
+//   plan_r2c, plan_c2r   FFT plans (fft.cpp) for an (ms1, ms2, ms3) grid
+ermod::real_t ermod_recpcal_solute_grid(
+    void* plan_r2c, void* plan_c2r, int cnt, int tagslt, int stmax,
+    int splodr, int ms1, int ms2, int ms3, int nummol, int numatm,
+    const ermod::real_t* splval_host, const int* grdval_host,
+    const int* mol_begin_index_p, const ermod::real_t* charge_p,
+    ermod::real_t* cnvslt_p, const ermod::real_t* engfac_p, void* rcpslt_p) {
+  const int cc = ms1 / 2 + 1;  // length of the half axis
+  const std::int64_t ngrid = static_cast<std::int64_t>(ms1) * ms2 * ms3;
+  if (ngrid > std::numeric_limits<int>::max())
+    Kokkos::abort("ermod recpcal: grid too large for one kernel");
+
+  const ResidentView<const int*> mol_begin_index(mol_begin_index_p, nummol + 1);
+  const ResidentView<const real_t*> charge(charge_p, numatm);
+  // the grid of this slot only
+  real_t* const grid_p = cnvslt_p + ngrid * (cnt - 1);
+  const ResidentView<real_t***> grid(grid_p, ms1, ms2, ms3);
+  const ResidentView<const real_t***> engfac(engfac_p, cc, ms2, ms3);
+  const ResidentView<complex_t***> rcpslt(static_cast<complex_t*>(rcpslt_p),
+                                          cc, ms2, ms3);
+
+  // ---- the solute's spline data: host -> device
+  SoluteScratch& scratch = solute_scratch();
+  if (static_cast<int>(scratch.splval.extent(0)) != splodr ||
+      static_cast<int>(scratch.splval.extent(2)) != stmax) {
+    scratch.splval = ermod::DeviceView<real_t***>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::splval"),
+                           Kokkos::WithoutInitializing),
+        splodr, 3, stmax);
+    scratch.grdval = ermod::DeviceView<int**>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::grdval"),
+                           Kokkos::WithoutInitializing),
+        3, stmax);
+  }
+  Kokkos::deep_copy(scratch.splval, ermod::FortranView<const real_t***>(
+                                        splval_host, splodr, 3, stmax));
+  Kokkos::deep_copy(scratch.grdval,
+                    ermod::FortranView<const int**>(grdval_host, 3, stmax));
+  const ermod::DeviceView<const real_t***> splval = scratch.splval;
+  const ermod::DeviceView<const int**> grdval = scratch.grdval;
+
+  // ---- 1. spread the charges. Different sites reach the same grid
+  // points, hence the atomic update.
+  // (mol_begin_index lives on the device: it can only be read inside
+  // a kernel, not here on the host)
+  Kokkos::parallel_for(
+      "ermod::recpcal::spread",
+      Kokkos::RangePolicy<ermod::ExecSpace>(0, stmax),
+      KOKKOS_LAMBDA(const int sid) {
+        const int ati0 = mol_begin_index(tagslt - 1) - 1;
+        const real_t chr = charge(ati0 + sid);
+        for (int cg3 = 0; cg3 < splodr; ++cg3)
+          for (int cg2 = 0; cg2 < splodr; ++cg2)
+            for (int cg1 = 0; cg1 < splodr; ++cg1) {
+              const int rc1 = wrap(grdval(0, sid) - cg1, ms1);
+              const int rc2 = wrap(grdval(1, sid) - cg2, ms2);
+              const int rc3 = wrap(grdval(2, sid) - cg3, ms3);
+              const real_t factor = chr * splval(cg1, 0, sid) *
+                                    splval(cg2, 1, sid) * splval(cg3, 2, sid);
+              Kokkos::atomic_add(&grid(rc1, rc2, rc3), factor);
+            }
+      });
+
+  // ---- 2. to reciprocal space
+  ermod_fft_r2c(plan_r2c, grid_p, rcpslt_p);
+
+  // ---- 3. self-energy: 0.5 * sum over the whole reciprocal grid of
+  // engfac |rcpslt|^2. Only half of the grid is stored; by symmetry
+  // every stored plane counts in full, except the first one (and the
+  // last one when ms1 is even), which count half.
+  const bool ms1_even = (ms1 % 2 == 0);
+  const int nhalf = cc * ms2 * ms3;
+  real_t self_energy = 0;
+  Kokkos::parallel_reduce(
+      "ermod::recpcal::self_energy",
+      Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
+      KOKKOS_LAMBDA(const int idx, real_t& sum) {
+        const int i = idx % cc;
+        const int j = (idx / cc) % ms2;
+        const int k = idx / (cc * ms2);
+        const complex_t z = rcpslt(i, j, k);
+        const real_t e = engfac(i, j, k) * (z.real() * z.real() + z.imag() * z.imag());
+        sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
+      },
+      self_energy);
+
+  // ---- 4. Green's function
+  Kokkos::parallel_for(
+      "ermod::recpcal::greens_function",
+      Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
+      KOKKOS_LAMBDA(const int idx) {
+        const int i = idx % cc;
+        const int j = (idx / cc) % ms2;
+        const int k = idx / (cc * ms2);
+        rcpslt(i, j, k) = engfac(i, j, k) * rcpslt(i, j, k);
+      });
+
+  // ---- 5. back to real space
+  ermod_fft_c2r(plan_c2r, rcpslt_p, grid_p);
+
+  return self_energy;
+}
+
+// recpcal_energy_soln: for cnt = 1..maxdst and k = 1..slvmax, adds to
+// uvengy(k, cnt) the energy of solvent molecule tagpt(k) in the
+// potential of solute molecule sltlist(cnt).
+void ermod_recpcal_energy_soln(int splodr, int ms1, int ms2, int ms3,
+                               int maxdst, int slvmax, int nummol, int numatm,
+                               int nsplsite, const int* sltlist,
+                               const int* tagpt, const int* mol_begin_index,
+                               const int* numsite, const int* slvtag,
+                               const ermod::real_t* charge,
+                               const ermod::real_t* splslv, const int* grdslv,
+                               const ermod::real_t* cnvslt,
+                               ermod::real_t* uvengy) {
+  gather_energy("ermod::recpcal_energy_soln", {splodr, ms1, ms2, ms3}, maxdst,
+                slvmax, nummol, numatm, nsplsite, sltlist, tagpt,
+                mol_begin_index, numsite, slvtag, charge, splslv, grdslv,
+                cnvslt, uvengy);
+}
+
+// recpcal_energy_refs: for cnt = 1..maxdst and i = 1..slvmax, adds to
+// uvengy(i, cnt) the energy of solvent molecule i in the potential of
+// the cnt-th inserted solute.
+void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3,
+                               int maxdst, int slvmax, int nummol, int numatm,
+                               int nsplsite, const int* mol_begin_index,
+                               const int* numsite, const int* slvtag,
+                               const ermod::real_t* charge,
+                               const ermod::real_t* splslv, const int* grdslv,
+                               const ermod::real_t* cnvslt,
+                               ermod::real_t* uvengy) {
+  gather_energy("ermod::recpcal_energy_refs", {splodr, ms1, ms2, ms3}, maxdst,
+                slvmax, nummol, numatm, nsplsite, nullptr, nullptr,
+                mol_begin_index, numsite, slvtag, charge, splslv, grdslv,
+                cnvslt, uvengy);
+}
+
+}  // extern "C"

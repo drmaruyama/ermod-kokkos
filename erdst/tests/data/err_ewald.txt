@@ -1,0 +1,3 @@
+&ene_param
+      iseed = 1, slttype = 1, cltype = 1, ew1max = 10
+/

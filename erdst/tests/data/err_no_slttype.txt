@@ -1,0 +1,3 @@
+&ene_param
+      iseed = 1, cltype = 2, screen = 0.3
+/

@@ -1,0 +1,3 @@
+&ene_param
+      iseed = 1, slttype = 2, screen = 0.3, maxins = 0
+/

@@ -1,0 +1,8 @@
+! flexible solute, restrained to a reference, rejection by RMSD
+&ene_param
+      iseed = 31, slttype = 3,
+      insposition = 5, refspec = 1, 2, lwreg = 0.0, upreg = 2.5,
+      insstructure = 1, lwstr = 0.0, upstr = 1.5,
+      wgtins = 1, insorient = 1,
+      cltype = 2, screen = 0.32, ms1max = 64
+/

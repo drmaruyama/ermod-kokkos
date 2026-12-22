@@ -1,0 +1,8 @@
+! the deprecated way of choosing the solute and the insertion
+&ene_param
+      iseed = 7, slttype = 2,
+      sltpick = 2, refpick = 3,
+      inscnd = 1, lwreg = 0.0, upreg = 5.5,
+      inscfg = 1,
+      cltype = 2, screen = 0.3, ms1max = 32
+/

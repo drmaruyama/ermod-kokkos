@@ -1,0 +1,4 @@
+&ene_param
+      iseed = 1, slttype = 3, cltype = 2, screen = 0.3, ms1max = 32, maxins = 3,
+      inscfg = 2
+/

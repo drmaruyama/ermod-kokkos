@@ -1,0 +1,9 @@
+&ene_param
+      iseed = 1, slttype = 2, cltype = 2, screen = 0.3, ms1max = 32, maxins = 7, selfcal = 1
+/
+&hist
+      eclbin = 5.0e-2, ecfbin = 2.0e-3, ec0bin = 2.0e-4, finfac = 10.0,
+      ecdmin = -20.0,  ecfmns = -0.20,  ecdcen = 0.0,    eccore = 20.0,
+      ecdmax = 1.0e11, pecore = 100,
+      ecprread = 1
+/

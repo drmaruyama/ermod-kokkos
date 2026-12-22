@@ -1,0 +1,12 @@
+&ene_param
+      iseed = 1,
+      slttype = 2,
+      boxshp = 1,
+      estype = 2,
+      inptemp = 300,
+      ljformat = 2, ljswitch = 3, cmbrule = 1,
+      elecut = 10.0, upljcut = 10.0, lwljcut = 8.5,
+      cltype = 3, screen = 0.31,  splodr = 4, ms1max = 60, ms2max = 64, ms3max = 72,
+      maxins = 500, engdiv = 5, skpcnf = 2,
+      ermax_limit = 20000
+/

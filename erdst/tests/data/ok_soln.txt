@@ -1,0 +1,17 @@
+! solution system, as gen_input writes it
+&ene_param
+      iseed = 123456789,
+      slttype = 1,
+      boxshp = 1,
+      estype = 2,
+      inptemp = 298.15,
+      elecut = 12.0,
+      upljcut = 10.0, lwljcut = 9.0,
+      cltype = 2, screen = 0.35,  splodr = 6, ms1max = 96,
+      engdiv = 10
+/
+&hist
+      eclbin = 5.0e-2, ecfbin = 2.0e-3, ec0bin = 2.0e-4, finfac = 10.0,
+      ecdmin = -80.0,  ecfmns = -0.20,  ecdcen = 0.0,    eccore = 20.0,
+      ecdmax = 1.0e11, pecore = 200
+/

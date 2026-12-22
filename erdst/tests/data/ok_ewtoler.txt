@@ -1,0 +1,5 @@
+! screening parameter from the Ewald tolerance
+&ene_param
+      iseed = 5, slttype = 1,
+      cltype = 2, ewtoler = 1.0e-6, scrtype = 'distance', elecut = 9.0, ms1max = 80
+/
