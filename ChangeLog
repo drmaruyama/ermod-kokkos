@@ -1,0 +1,63 @@
+version 1.0.0 (not yet released)
+This is the first version of ermod-kokkos: erdst of ERmod written anew
+in C++ with Kokkos, from the Fortran sources of the GPU version of
+ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
+
+* New features:
+    * erdst is written in C++; its kernels run in Kokkos. One source
+    serves NVIDIA GPUs (Kokkos CUDA) and CPUs (Kokkos Serial, one MPI
+    process per core). No Fortran compiler is needed.
+    * The 3D FFT is done through Kokkos-FFT (cuFFT on NVIDIA GPUs, FFTW
+    on CPUs).
+    * Environment variable ERMOD_DEBUG: prints the terms of the
+    self-energy of every insertion.
+* Build System:
+    * CMake in place of configure and make; see README.md for the steps
+    from Kokkos to erdst.
+    * MPI is optional (-DERMOD_ENABLE_MPI=OFF builds a program for a
+    single process). Double precision with -DERMOD_ENABLE_DOUBLE=ON;
+    single precision is the default.
+    * Tests: "ctest" runs the kernels, the host-side parts and the whole
+    program on small systems.
+* Solvation Free Energy:
+    * slvfe is not part of this repository. The free energy is
+    calculated from the output of erdst with pyslvfe
+    (https://github.com/drmaruyama/pyslvfe).
+* Bug fixes (these change results):
+    * Solution systems with several solute molecules: for every solute
+    molecule but the last, the energy with the last solute molecule was
+    left out of the histograms and the molecule's pair with itself was
+    counted at energy zero. Systems with one solute molecule were not
+    affected.
+    * Best fit of two structures (insertion relative to a reference
+    structure, RMSD conditions): for sites in a plane, such as any three
+    sites or a ring, the worst rotation could be taken instead of the
+    best one; and the fit of a structure onto an unrotated copy of
+    itself stopped with "error on Jacobi routine".
+    * PPPM: the third component of the wave vector in the Green function
+    used ms2max in place of ms3max. (Also corrected in ERmod.)
+    * The bin of an energy beyond the last mesh point of a solvent
+    species without a core region (pecore = 0), and of a self-energy
+    beyond the last point of its mesh, was looked up outside the mesh.
+    * The last bin of a solvent species without a core region was
+    written with an upper edge taken from the next species.
+* Bug fixes (others):
+    * A run without "screen" in parameters_er did not end in single
+    precision: the bisection for the screening parameter could not reach
+    its tolerance. (Also corrected in ERmod.)
+    * Permutation file: both numbers of a line are validated before they
+    are used. (As in ERmod.)
+    * RefInfo: lines shorter than six characters are accepted.
+* Misc:
+    * Results can differ from those of the Fortran version in the last
+    place, depending on the mathematical library the program is linked
+    with (erf, erfc).
+    * The settings block_threshold, solute_self_calc, solute_LatticeSum,
+    solute_cut_ele, solute_cut_lwlj and solute_cut_uplj of ERmod are not
+    available, as they were not in the GPU version. A parameters_er that
+    has one of them is rejected with a message that names it.
+    * The extensions of ERmod (extensions/) are not included.
+    * The program ends with a non-zero exit status after an error.
+
+For the history of ERmod before this, see the ChangeLog of ERmod
+(https://sourceforge.net/projects/ermod/).

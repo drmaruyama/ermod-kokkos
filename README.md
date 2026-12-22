@@ -22,6 +22,9 @@ ERmod at https://sourceforge.net/projects/ermod/.
 - `tools/` : the scripts of ERmod that prepare the input of `erdst`
   from the files of AMBER, CHARMM, GENESIS, GROMACS, LAMMPS and NAMD
 
+`ChangeLog` lists what has changed, and which corrections change
+results.
+
 ## Requirements
 
 - A C++20 compiler (GCC 10.4 or later) and a C compiler
