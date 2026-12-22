@@ -24,6 +24,8 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     cutoffs, as judged from one distance between the two molecules, is
     left out without going through its pairs of sites. The values are
     the same.
+    * cmake and erdst warn when the program is built without
+    optimization.
     * Environment variable ERMOD_DEBUG: prints the terms of the
     self-energy of every insertion.
 * Build System:

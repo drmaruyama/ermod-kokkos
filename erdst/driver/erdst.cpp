@@ -1091,6 +1091,9 @@ void Erdst::run() {
     std::printf(" This is free software, and you can redistribute it\n");
     std::printf(" and/or modify it under certain conditions.\n");
     std::printf(" See LICENSE file for details.\n");
+    if (!host_code_is_optimized())
+      std::printf(" Warning: this erdst was compiled without optimization and is slower than it should be;\n"
+                  "          build it again in a new, empty build directory\n");
     std::fflush(stdout);
     vmd_plugins_load();
     if (system_.open("HISTORY") != TrajStatus::ok) stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");

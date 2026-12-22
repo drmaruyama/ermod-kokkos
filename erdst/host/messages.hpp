@@ -25,6 +25,11 @@
 
 namespace ermod {
 
+// False if this library (the part of the program that runs on the
+// host) is known to have been compiled without optimization; then the
+// histograms and the set-up take several times as long as they should.
+bool host_code_is_optimized();
+
 // What is printed before the program stops with error "code": one or
 // two lines, each ending with a newline.
 std::string error_message(const std::string& code, const EneParam& p);

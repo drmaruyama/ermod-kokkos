@@ -15,6 +15,23 @@ include(GNUInstallDirs)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
+# A build directory keeps the build type and the compiler flags it was
+# first configured with, also when the compiler is changed later. A GPU
+# build without optimization looks fine at first sight -- the kernels
+# are as fast as ever -- but its host side is several times slower.
+if(NOT CMAKE_CONFIGURATION_TYPES)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" ERMOD_BUILD_TYPE_UPPER)
+  set(ERMOD_CXX_FLAGS_IN_USE "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${ERMOD_BUILD_TYPE_UPPER}}")
+  message(STATUS "erdst: build type ${CMAKE_BUILD_TYPE}, C++ flags:${ERMOD_CXX_FLAGS_IN_USE}")
+  if(NOT ERMOD_CXX_FLAGS_IN_USE MATCHES "(^| )[-/](O[1-9sxz]|Ofast|fast)")
+    message(WARNING "erdst: no optimization among the C++ compiler flags "
+                    "(build type ${CMAKE_BUILD_TYPE}, flags \"${ERMOD_CXX_FLAGS_IN_USE}\"). "
+                    "The host side of the program will be several times slower. "
+                    "A build directory keeps the build type and the flags it was first "
+                    "configured with: configure in a new, empty build directory, or give "
+                    "-DCMAKE_BUILD_TYPE=Release and -DCMAKE_CXX_FLAGS_RELEASE=\"-O3 -DNDEBUG\".")
+  endif()
+endif()
 
 # The installed program finds the shared libraries it was linked with
 # (FFTW, MPI, CUDA, ...) where they were at build time, also when they

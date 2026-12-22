@@ -20,6 +20,17 @@
 
 namespace ermod {
 
+bool host_code_is_optimized() {
+  // GCC, Clang and the Intel compiler define __OPTIMIZE__ when they
+  // optimize; with other compilers nothing is known
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__NVCOMPILER) && !defined(__PGI) && !defined(__OPTIMIZE__)
+  return false;
+#else
+  return true;
+#endif
+}
+
+
 namespace {
 
 struct Entry {
