@@ -184,6 +184,11 @@ mpirun -np 8 erdst         # eight processes
 the file `parameters_er`. The scripts in `tools/` write the other input
 files.
 
+The free energy is then calculated with pyslvfe, in the directory that
+holds the two directories of the `erdst` runs, `soln/` and `refs/`, and
+the file `parameters_fe`; `parameters_fe.example` is an example of
+that file.
+
 ## Trajectory plugins
 
 `erdst` reads the trajectory through the plugins of VMD, choosing the
