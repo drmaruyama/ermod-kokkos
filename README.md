@@ -180,6 +180,11 @@ mpirun -np 8 erdst         # eight processes
   run from the build directory finds them through the environment
   variable `ERMOD_PLUGINS`, which names the directory of the plugins
   (`vmdplugins/libexec`).
+- At its end the program prints where the time went: seconds of
+  wall-clock time per phase of the calculation (reading, insertion,
+  real space, reciprocal space, accumulation, output, ...). With
+  several processes, the mean over the processes and the largest value
+  among them.
 - With the environment variable `ERMOD_DEBUG` set, the terms of the
   self-energy of every insertion are printed to standard error.
 

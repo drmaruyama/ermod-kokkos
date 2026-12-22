@@ -156,6 +156,71 @@ void warning(const char* code) {
   stop("");
 }
 
+// ------------------------------------------------------ time taken
+
+// Where the time of a run goes. One phase is current at any moment;
+// the kernels have finished when their call returns (they end with a
+// fence), so that the wall clock is right for a GPU as well.
+class Stopwatch {
+ public:
+  enum Phase {
+    setup,       // settings, system, energy coordinate, reference structure
+    read,        // configurations: reading and dealing out to the processes
+    insertion,   // placing the solute (and reading its structures)
+    region,      // is the solute inside the region of the analysis?
+    real,        // real space: coordinates in the normal system, pair energies
+    recp_grid,   // reciprocal space: Green function, charge grid of the solvent
+    recp,        // reciprocal space: charge grid of the solute, energies
+    self,        // self-energy of the solute
+    copy,        // energies from the device to the host
+    accumulate,  // into the histograms
+    output,      // sums over the processes, averages, files
+    other,
+    nphase
+  };
+  static const char* name(const int phase) {
+    static const char* const names[nphase] = {
+        "set-up",
+        "reading the configurations",
+        "insertion of the solute",
+        "region of the solute",
+        "real space",
+        "reciprocal space: solvent grid",
+        "reciprocal space: energies",
+        "self-energy of the solute",
+        "energies to the host",
+        "accumulation",
+        "averages and output",
+        "other"};
+    return names[phase];
+  }
+
+  Stopwatch() : start_(clock::now()), since_(start_) {}
+  // from now on the time counts for this phase
+  void to(const Phase phase) {
+    const clock::time_point now = clock::now();
+    seconds_[current_] += std::chrono::duration<double>(now - since_).count();
+    since_ = now;
+    current_ = phase;
+  }
+  // seconds per phase so far; the last element is the total
+  void seconds(double* out) {
+    to(current_);
+    double total = 0;
+    for (int i = 0; i < nphase; ++i) {
+      out[i] = seconds_[i];
+      total += seconds_[i];
+    }
+    out[nphase] = total;
+  }
+
+ private:
+  using clock = std::chrono::steady_clock;
+  clock::time_point start_, since_;
+  Phase current_ = other;
+  double seconds_[nphase] = {};
+};
+
 // ------------------------------------------------- device copies
 
 template <class T>
@@ -256,6 +321,9 @@ class Erdst {
   real_t usreal_ = 0;
   bool permutation_ready_ = false;
   bool debug_ = (std::getenv("ERMOD_DEBUG") != nullptr);
+
+  Stopwatch watch_;
+  void report_times();
 };
 
 // -------------------------------------------------------------- set-up
@@ -598,6 +666,7 @@ void Erdst::engconst(const int stnum) {
 
   if (myrank_ < nactive_) {
     // geometry of the cell; reciprocal space: grid and charges
+    watch_.to(Stopwatch::recp_grid);
     cell_geometry(cell_, invcl_, celllen_, volume_);
     if (pme()) {
       if (!pme_initialized_) {
@@ -626,10 +695,13 @@ void Erdst::engconst(const int stnum) {
         halt("rcp_cns");
     }
 
+    watch_.to(Stopwatch::other);
     ermod_uvengy_clear(slvmax_, maxdst_, dev(uvengy_));
     if (soln()) {
       get_uv_energy_soln();
+      watch_.to(Stopwatch::copy);
       dev_to_host(uvengy_);
+      watch_.to(Stopwatch::accumulate);
       for (int cnt = 1; cnt <= maxdst_; ++cnt) {
         if (skipcond_[cnt - 1]) continue;
         // the solute molecule whose energies are added: it is the one
@@ -639,9 +711,12 @@ void Erdst::engconst(const int stnum) {
       }
     } else {
       get_uv_energy_refs(stnum);
+      watch_.to(Stopwatch::copy);
       dev_to_host(uvengy_);
+      watch_.to(Stopwatch::accumulate);
       for (int cnt = 1; cnt <= maxdst_; ++cnt) update_histogram(cnt);
     }
+    watch_.to(Stopwatch::output);
 
     if (soln()) {
       // flcuv.tt: the energies of every active process, on process 0
@@ -668,6 +743,7 @@ void Erdst::engconst(const int stnum) {
   }
 
   par::active_end();
+  watch_.to(Stopwatch::other);
 }
 
 // engproc::get_uv_energy_soln
@@ -679,11 +755,13 @@ void Erdst::get_uv_energy_soln() {
   // real space and, when applicable, reciprocal space for every solute
   // molecule at once
   if (pme()) {
+    watch_.to(Stopwatch::real);
     realcal_prepare();
     ermod_real_energy_soln(maxdst_, slvmax_, ismax, t_.nummol, t_.numatm, t_.ljtype_max, dev(m_.sltlist),
                            dev(tagpt_), dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
                            dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
     if (do_recp) {
+      watch_.to(Stopwatch::recp);
       ermod_recp_prepare_solute_soln(maxdst_, m_.sltlist.data(), t_.numsite.data(), t_.mol_begin_index.data(),
                                      sitepos_.data(), invcl_, t_.numatm, dev(t_.mol_begin_index), dev(t_.charge));
       if (ermod_recp_energy_soln(maxdst_, slvmax_, t_.numatm, tagpt_.data(), dev(m_.sltlist), dev(tagpt_),
@@ -697,13 +775,16 @@ void Erdst::get_uv_energy_soln() {
   for (int cnt = 1; cnt <= maxdst_; ++cnt) {
     tagslt_ = m_.sltlist[cnt - 1];
     stat_weight_solute_ = real_t(1);
+    watch_.to(Stopwatch::region);
     skipcond_[cnt - 1] = check_mol_configuration() ? 1 : 0;
     if (skipcond_[cnt - 1]) continue;
 
+    watch_.to(Stopwatch::real);
     realcal_prepare();
 
     real_t uvrecp = 0;
     if (pme()) {
+      watch_.to(Stopwatch::self);
       if (do_recp) uvrecp = ermod_recp_self_energy(cnt);
     } else {
       if (p_.cltype != EL_COULOMB) stop("cannot happen: realcal_bare is called only when cltype is 'bare coulomb'.");
@@ -713,6 +794,7 @@ void Erdst::get_uv_energy_soln() {
     }
 
     // self-energy of the solute
+    watch_.to(Stopwatch::self);
     real_t pairep = 0;
     const int first = t_.mol_begin_index[tagslt_ - 1];
     if (p_.cltype != EL_COULOMB) pairep = ermod_real_self_energy(first, t_.numsite[tagslt_ - 1], &t_.charge[first - 1]);
@@ -729,6 +811,7 @@ void Erdst::get_uv_energy_refs(const int stnum) {
   }
 
   // determine / pick solute structure
+  watch_.to(Stopwatch::insertion);
   tagslt_ = m_.sltlist[0];
   for (int cnt = 1; cnt <= maxdst_; ++cnt) instslt_proc(cnt);
   if (stnum == t_.maxcnf / p_.skpcnf) {
@@ -737,6 +820,7 @@ void Erdst::get_uv_energy_refs(const int stnum) {
   }
 
   // at this moment all coordinates in the system are determined
+  watch_.to(Stopwatch::real);
   realcal_prepare();
 
   const bool do_recp = pme() && !t_.solute_charge_is_zero;
@@ -747,6 +831,7 @@ void Erdst::get_uv_energy_refs(const int stnum) {
                            dev(t_.mol_begin_index), dev(t_.numsite), dev(t_.ljtype), dev(t_.charge),
                            dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
     if (do_recp) {
+      watch_.to(Stopwatch::recp);
       ermod_recp_prepare_solute_refs(tagslt_, maxdst_, t_.numsite.data(), t_.mol_begin_index.data(), sitepos_.data(),
                                      invcl_, t_.numatm, dev(t_.mol_begin_index), dev(t_.charge));
       if (t_.sluvid[tagslt_ - 1] == 0) stop("");
@@ -763,6 +848,7 @@ void Erdst::get_uv_energy_refs(const int stnum) {
                            dev(t_.ljene_mat), dev(t_.ljlensq_mat), dev(uvengy_));
   }
 
+  watch_.to(Stopwatch::self);
   const int first = t_.mol_begin_index[tagslt_ - 1];
   for (int cnt = 1; cnt <= maxdst_; ++cnt) {
     const real_t uvrecp = do_recp ? ermod_recp_self_energy(cnt) : real_t(0);
@@ -967,9 +1053,11 @@ void Erdst::run() {
     if (system_.open("HISTORY") != TrajStatus::ok) stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
   }
 
+  watch_.to(Stopwatch::setup);
   setparam();
   enginit();
   if (p_.insorigin == INSORG_REFSTR || p_.insstructure == INSSTR_RMSD) load_reference();
+  watch_.to(Stopwatch::other);
 
   int stnum = 0;
   const int frames_per_div = t_.maxcnf / p_.skpcnf / p_.engdiv;
@@ -978,12 +1066,16 @@ void Erdst::run() {
   for (int idiv = 1; idiv <= p_.engdiv; ++idiv) {
     engclear();
     for (int iframe = 1; iframe <= frames_per_div; iframe += nprocs_) {
+      watch_.to(Stopwatch::read);
       const int nread = getconf_parallel(frames_per_div - iframe + 1);
+      watch_.to(Stopwatch::other);
       nactive_ = nread;
       engconst(stnum + myrank_ + 1);
       stnum += nread;
     }
+    watch_.to(Stopwatch::output);
     engstore(stnum);
+    watch_.to(Stopwatch::other);
   }
 
   if (myrank_ == 0) {
@@ -992,8 +1084,31 @@ void Erdst::run() {
     system_.close();
     vmd_plugins_unload();
   }
+  report_times();
   std::fflush(stdout);
   ermod_kokkos_finalize();
+}
+
+// Where the time went: per phase, the mean over the processes and the
+// largest value among them, in seconds of wall-clock time.
+void Erdst::report_times() {
+  double mean[Stopwatch::nphase + 1], most[Stopwatch::nphase + 1];
+  watch_.seconds(mean);
+  for (int i = 0; i <= Stopwatch::nphase; ++i) most[i] = mean[i];
+  par::reduce(mean, Stopwatch::nphase + 1, par::Op::sum, 0);
+  par::reduce(most, Stopwatch::nphase + 1, par::Op::max, 0);
+  if (myrank_ != 0) return;
+
+  std::printf("\n Time in seconds (wall clock)");
+  if (nprocs_ > 1) std::printf(": mean over the %d processes, and the largest", nprocs_);
+  std::printf("\n");
+  for (int i = 0; i <= Stopwatch::nphase; ++i) {
+    const char* what = (i == Stopwatch::nphase) ? "total" : Stopwatch::name(i);
+    const double total = mean[Stopwatch::nphase];
+    std::printf("   %-32s%12.3f", what, mean[i] / nprocs_);
+    if (nprocs_ > 1) std::printf("%12.3f", most[i]);
+    std::printf("%7.1f %%\n", total > 0 ? 100.0 * mean[i] / total : 0.0);
+  }
 }
 
 }  // namespace
