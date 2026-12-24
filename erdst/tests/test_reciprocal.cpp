@@ -30,6 +30,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -51,6 +52,7 @@ void ermod_recp_prepare_solute_refs(int tagslt, int maxdst, const int* numsite,
                                     const int* mol_begin_index, const R* sitepos, const R* invcl,
                                     int numatm, const int* mol_begin_index_dev, const R* charge_dev);
 R ermod_recp_self_energy(int cnt);
+void ermod_recp_set_solute_grids_together(int mode);
 int ermod_recp_energy_soln(int maxdst, int slvmax, int numatm, const int* tagpt,
                            const int* sltlist_dev, const int* tagpt_dev,
                            const int* mol_begin_index_dev, const int* numsite_dev,
@@ -100,6 +102,8 @@ Stencil stencil(const int order, const int K[3], const double inv[9], const R* x
 }
 
 }  // namespace
+
+int compared = 0, self_bits_differ = 0, uv_bits_differ = 0;
 
 int main(int argc, char** argv) {
   Kokkos::initialize(argc, argv);
@@ -244,7 +248,12 @@ int main(int argc, char** argv) {
             }
           }
 
-          // ---- implementation under test, driven as Fortran drives it
+          // ---- implementation under test, driven as the program drives
+          // it; the grids of the solute slots made one by one, then many
+          // at a time
+          std::vector<R> one_uv, one_self;
+          for (int together = 0; together <= 1; ++together) {
+          ermod_recp_set_solute_grids_together(together);
           const R start = R(0.25);
           std::vector<R> uv(slvmax * maxdst, start);
           auto d_sltlist = to_device("sltlist", sltlist);
@@ -288,11 +297,28 @@ int main(int argc, char** argv) {
           }
           const bool ok = (status == 0) && finite && nonzero > 0 && diff_self < rtol * max_self && diff_uv < rtol * max_uv;
           if (!ok) ++nfail;
-          std::printf("%-4s grid %dx%dx%d order %d  self-energy: max=%.3e diff=%.3e   energies (%2d non-zero): "
+          std::printf("%-4s grid %dx%dx%d order %d %-10s self-energy: max=%.3e diff=%.3e   energies (%2d non-zero): "
                       "max=%.3e diff=%.3e  %s\n",
-                      refs ? "refs" : "soln", K[0], K[1], K[2], order, max_self, diff_self, nonzero, max_uv, diff_uv,
-                      ok ? "ok" : "FAIL");
+                      refs ? "refs" : "soln", K[0], K[1], K[2], order, together ? "together" : "one by one", max_self,
+                      diff_self, nonzero, max_uv, diff_uv, ok ? "ok" : "FAIL");
+          std::vector<R> self(maxdst);
+          for (int cnt = 0; cnt < maxdst; ++cnt) self[cnt] = ermod_recp_self_energy(cnt + 1);
+          if (together == 0) {
+            one_uv = uv;
+            one_self = self;
+          } else {
+            // not required (the transforms of many grids at once may
+            // round differently), but worth knowing
+            if (std::memcmp(one_self.data(), self.data(), self.size() * sizeof(R)) != 0) ++self_bits_differ;
+            if (std::memcmp(one_uv.data(), uv.data(), uv.size() * sizeof(R)) != 0) ++uv_bits_differ;
+            ++compared;
+          }
+          }
+          ermod_recp_set_solute_grids_together(-1);
         }
+
+    std::printf("solute grids one by one and together, %d cases: self-energies differ in some bit in %d, energies in %d\n",
+                compared, self_bits_differ, uv_bits_differ);
 
     // a solvent molecule that was not announced at initialization
     {

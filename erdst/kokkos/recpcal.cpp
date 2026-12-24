@@ -236,6 +236,11 @@ void gather_energy(const char* label, const GridSize& g, const int maxdst,
 struct SoluteScratch {
   ermod::DeviceView<real_t***> splval;
   ermod::DeviceView<int**> grdval;
+  // for several slots at once (ermod_recpcal_solute_grids)
+  ermod::DeviceView<real_t****> splval_batch;  // (splodr, 3, stmax, slots)
+  ermod::DeviceView<int***> grdval_batch;      // (3, stmax, slots)
+  ermod::DeviceView<int*> tagslt_batch;        // molecule of every slot
+  ermod::DeviceView<complex_t****> rcp_batch;  // (ms1/2 + 1, ms2, ms3, slots)
 };
 SoluteScratch& solute_scratch() {
   static SoluteScratch s;
@@ -253,6 +258,9 @@ void recpcal_release() { solute_scratch() = SoluteScratch(); }
 extern "C" {
 
 // from fft.cpp
+void* ermod_fft_batch_plan(int n1, int n2, int n3, int nbatch, ermod::real_t* real_grids, void* complex_grids);
+void ermod_fft_batch_r2c(void* handle, ermod::real_t* in, void* out);
+void ermod_fft_batch_c2r(void* handle, void* in, ermod::real_t* out);
 void ermod_fft_r2c(void* handle, ermod::real_t* in, void* out);
 void ermod_fft_c2r(void* handle, void* in, ermod::real_t* out);
 
@@ -391,6 +399,129 @@ ermod::real_t ermod_recpcal_solute_grid(
   ermod_fft_c2r(plan_c2r, rcpslt_p, grid_p);
 
   return self_energy;
+}
+
+// The same for the slots first .. first + nbatch - 1 at once (first
+// counted from 1): one kernel and one transform for all of them, where
+// ermod_recpcal_solute_grid, called slot by slot, starts half a dozen
+// kernels per slot. That matters on a GPU, where starting a kernel
+// costs more than the work on a grid of this size.
+//
+//   tagslt_host (nbatch)                   molecule of every slot
+//   splval_host (splodr, 3, stmax, nbatch) spline values of its sites
+//   grdval_host (3, stmax, nbatch)         and their grid points
+//   self_energy_host (nbatch)              out
+//
+// The self-energy is still summed slot by slot, by the kernel of
+// ermod_recpcal_solute_grid, so that it comes out the same to the last
+// bit: a sum on a GPU depends on how the kernel is cut into threads.
+void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
+                                int nummol, int numatm, const int* tagslt_host,
+                                const ermod::real_t* splval_host, const int* grdval_host,
+                                const int* mol_begin_index_p, const ermod::real_t* charge_p,
+                                ermod::real_t* cnvslt_p, const ermod::real_t* engfac_p,
+                                ermod::real_t* self_energy_host) {
+  if (nbatch <= 0) return;
+  const int cc = ms1 / 2 + 1;
+  const std::int64_t ngrid = static_cast<std::int64_t>(ms1) * ms2 * ms3;
+  if (ngrid > std::numeric_limits<int>::max()) Kokkos::abort("ermod recpcal: grid too large for one kernel");
+  const int nhalf = cc * ms2 * ms3;
+
+  const ResidentView<const int*> mol_begin_index(mol_begin_index_p, nummol + 1);
+  const ResidentView<const real_t*> charge(charge_p, numatm);
+  real_t* const grids_p = cnvslt_p + ngrid * (first - 1);
+  const ResidentView<real_t****> grids(grids_p, ms1, ms2, ms3, nbatch);
+
+  // ---- the spline data of the solute in every slot: host -> device
+  SoluteScratch& scratch = solute_scratch();
+  if (static_cast<int>(scratch.splval_batch.extent(0)) != splodr ||
+      static_cast<int>(scratch.splval_batch.extent(2)) != stmax ||
+      static_cast<int>(scratch.splval_batch.extent(3)) != nbatch) {
+    scratch.splval_batch = ermod::DeviceView<real_t****>();
+    scratch.grdval_batch = ermod::DeviceView<int***>();
+    scratch.tagslt_batch = ermod::DeviceView<int*>();
+    scratch.splval_batch = ermod::DeviceView<real_t****>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::splval_batch"), Kokkos::WithoutInitializing), splodr, 3,
+        stmax, nbatch);
+    scratch.grdval_batch = ermod::DeviceView<int***>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::grdval_batch"), Kokkos::WithoutInitializing), 3, stmax,
+        nbatch);
+    scratch.tagslt_batch = ermod::DeviceView<int*>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::tagslt_batch"), Kokkos::WithoutInitializing), nbatch);
+  }
+  if (static_cast<int>(scratch.rcp_batch.extent(0)) != cc || static_cast<int>(scratch.rcp_batch.extent(1)) != ms2 ||
+      static_cast<int>(scratch.rcp_batch.extent(2)) != ms3 ||
+      static_cast<int>(scratch.rcp_batch.extent(3)) != nbatch) {
+    scratch.rcp_batch = ermod::DeviceView<complex_t****>();
+    scratch.rcp_batch = ermod::DeviceView<complex_t****>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::rcp_batch"), Kokkos::WithoutInitializing), cc, ms2, ms3,
+        nbatch);
+  }
+  Kokkos::deep_copy(scratch.splval_batch, ermod::FortranView<const real_t****>(splval_host, splodr, 3, stmax, nbatch));
+  Kokkos::deep_copy(scratch.grdval_batch, ermod::FortranView<const int***>(grdval_host, 3, stmax, nbatch));
+  Kokkos::deep_copy(scratch.tagslt_batch, ermod::FortranView<const int*>(tagslt_host, nbatch));
+  const ermod::DeviceView<const real_t****> splval = scratch.splval_batch;
+  const ermod::DeviceView<const int***> grdval = scratch.grdval_batch;
+  const ermod::DeviceView<const int*> tagslt = scratch.tagslt_batch;
+  complex_t* const rcp_p = scratch.rcp_batch.data();
+
+  // ---- 1. spread the charges: one thread per site of every slot, as
+  // slot by slot
+  Kokkos::parallel_for(
+      "ermod::recpcal::spread_batch", Kokkos::RangePolicy<ermod::ExecSpace>(0, nbatch * stmax),
+      KOKKOS_LAMBDA(const int idx) {
+        const int b = idx / stmax;
+        const int sid = idx - b * stmax;
+        const int ati0 = mol_begin_index(tagslt(b) - 1) - 1;
+        const real_t chr = charge(ati0 + sid);
+        for (int cg3 = 0; cg3 < splodr; ++cg3)
+          for (int cg2 = 0; cg2 < splodr; ++cg2)
+            for (int cg1 = 0; cg1 < splodr; ++cg1) {
+              const int rc1 = wrap(grdval(0, sid, b) - cg1, ms1);
+              const int rc2 = wrap(grdval(1, sid, b) - cg2, ms2);
+              const int rc3 = wrap(grdval(2, sid, b) - cg3, ms3);
+              const real_t factor = chr * splval(cg1, 0, sid, b) * splval(cg2, 1, sid, b) * splval(cg3, 2, sid, b);
+              Kokkos::atomic_add(&grids(rc1, rc2, rc3, b), factor);
+            }
+      });
+
+  // ---- 2. to reciprocal space
+  void* const plans = ermod_fft_batch_plan(ms1, ms2, ms3, nbatch, grids_p, rcp_p);
+  ermod_fft_batch_r2c(plans, grids_p, rcp_p);
+
+  // ---- 3. self-energy, slot by slot (see above)
+  const bool ms1_even = (ms1 % 2 == 0);
+  const ResidentView<const real_t*> engfac_flat(engfac_p, nhalf);
+  for (int b = 0; b < nbatch; ++b) {
+    const ResidentView<const complex_t*> rcpslt_flat(rcp_p + static_cast<std::int64_t>(nhalf) * b, nhalf);
+    real_t self_energy = 0;
+    Kokkos::parallel_reduce(
+        "ermod::recpcal::self_energy",
+        Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
+        KOKKOS_LAMBDA(const int idx, real_t& sum) {
+          const int i = idx % cc;
+          const complex_t z = rcpslt_flat(idx);
+          const real_t e = engfac_flat(idx) * (z.real() * z.real() + z.imag() * z.imag());
+          sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
+        },
+        self_energy);
+    self_energy_host[b] = self_energy;
+  }
+
+  // ---- 4. Green's function
+  const std::int64_t nall = static_cast<std::int64_t>(nhalf) * nbatch;
+  const ResidentView<complex_t*> rcp_all(rcp_p, nall);
+  Kokkos::parallel_for(
+      "ermod::recpcal::greens_function_batch",
+      Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, nall),
+      KOKKOS_LAMBDA(const std::int64_t idx) {
+        const std::int64_t b = idx / nhalf;
+        const int at = static_cast<int>(idx - b * nhalf);
+        rcp_all(idx) = engfac_flat(at) * rcp_all(idx);
+      });
+
+  // ---- 5. back to real space
+  ermod_fft_batch_c2r(plans, rcp_p, grids_p);
 }
 
 // recpcal_energy_soln: for cnt = 1..maxdst and k = 1..slvmax, adds to

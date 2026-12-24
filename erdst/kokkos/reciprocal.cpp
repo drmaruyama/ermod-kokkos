@@ -31,8 +31,11 @@
 
 #include "ermod_kokkos.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "pme.hpp"
@@ -44,6 +47,12 @@ void* ermod_fft_plan_r2c(int n1, int n2, int n3);
 void* ermod_fft_plan_c2r(int n1, int n2, int n3);
 // recpcal.cpp
 void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst, ermod::real_t* cnvslt);
+void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
+                                int nummol, int numatm, const int* tagslt_host,
+                                const ermod::real_t* splval_host, const int* grdval_host,
+                                const int* mol_begin_index, const ermod::real_t* charge,
+                                ermod::real_t* cnvslt, const ermod::real_t* engfac,
+                                ermod::real_t* self_energy_host);
 ermod::real_t ermod_recpcal_solute_grid(void* plan_r2c, void* plan_c2r, int cnt, int tagslt,
                                         int stmax, int splodr, int ms1, int ms2, int ms3,
                                         int nummol, int numatm, const ermod::real_t* splval_host,
@@ -71,6 +80,27 @@ using complex_t = Kokkos::complex<real_t>;
 
 template <class DataType>
 using HostMirror = typename ermod::DeviceView<DataType>::host_mirror_type;
+
+// The potential grids of the solute slots: one slot after the other
+// (ermod_recpcal_solute_grid), or many at a time
+// (ermod_recpcal_solute_grids). -1: as suits the execution space, 0:
+// one by one, 1: together; 0 and 1 are for the tests.
+//
+// One by one is right for a single thread on the host: there is
+// nothing to gain from fewer kernels, and the results of the CPU
+// version stay as they are. Everywhere else the kernels are few and
+// large when the slots are taken together.
+int& solute_grids_mode() {
+  static int mode = -1;
+  return mode;
+}
+bool solute_grids_together() {
+  if (solute_grids_mode() >= 0) return solute_grids_mode() != 0;
+#if defined(KOKKOS_ENABLE_SERIAL)
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) return false;
+#endif
+  return true;
+}
 
 class Reciprocal {
  public:
@@ -177,6 +207,41 @@ class Reciprocal {
     grdval_.resize(static_cast<std::size_t>(3) * stmax);
 
     ermod_recpcal_clear_grids(ms_[0], ms_[1], ms_[2], maxdst, cnvslt_.data());
+
+    if (solute_grids_together()) {
+      // ---- several slots at a time: as many as keep the work array
+      // in reciprocal space within a quarter of a gigabyte, in blocks
+      // of equal size
+      const std::size_t nhalf = static_cast<std::size_t>(ms_[0] / 2 + 1) * ms_[1] * ms_[2];
+      const std::size_t fit = (std::size_t(256) << 20) / (nhalf * sizeof(complex_t));
+      const int nmax = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(fit, maxdst)));
+      const int nblock = (maxdst + nmax - 1) / nmax;
+      const int block = (maxdst + nblock - 1) / nblock;
+      const std::size_t per_slot = static_cast<std::size_t>(order_) * 3 * stmax;
+      splval_.resize(per_slot * block);
+      grdval_.resize(static_cast<std::size_t>(3) * stmax * block);
+      tagslt_block_.resize(block);
+      for (int first = 1; first <= maxdst; first += block) {
+        const int nb = std::min(block, maxdst - first + 1);
+        for (int b = 0; b < nb; ++b) {
+          const int cnt = first + b;
+          const int imol = sltlist ? sltlist[cnt - 1] : tagslt;
+          const int offset = sltlist ? 0 : (cnt - 1) * stmax;
+          tagslt_block_[b] = imol;
+          for (int sid = 0; sid < stmax; ++sid) {
+            const int ati = mol_begin_index[imol - 1] - 1 + sid + offset;
+            ermod::site_spline(spline_, invcl, ms_, sitepos + 3 * ati,
+                               &splval_[per_slot * b + static_cast<std::size_t>(order_) * 3 * sid],
+                               &grdval_[static_cast<std::size_t>(3) * (stmax * b + sid)]);
+          }
+        }
+        ermod_recpcal_solute_grids(first, nb, stmax, order_, ms_[0], ms_[1], ms_[2], nummol_, numatm,
+                                   tagslt_block_.data(), splval_.data(), grdval_.data(), mol_begin_index_dev,
+                                   charge_dev, cnvslt_.data(), engfac_.data(), &self_energy_[first - 1]);
+      }
+      return;
+    }
+
     for (int cnt = 1; cnt <= maxdst; ++cnt) {
       const int imol = sltlist ? sltlist[cnt - 1] : tagslt;
       const int offset = sltlist ? 0 : (cnt - 1) * stmax;
@@ -244,6 +309,7 @@ class Reciprocal {
   std::vector<real_t> self_energy_;  // per slot
   std::vector<real_t> splval_;       // (order, 3, sites of the solute), work
   std::vector<int> grdval_;          // (3, sites of the solute), work
+  std::vector<int> tagslt_block_;    // molecule of every slot of a block, work
 
   void* plan_r2c_ = nullptr;  // owned by fft.cpp, released with all plans
   void* plan_c2r_ = nullptr;
@@ -297,6 +363,10 @@ int ermod_recp_prepare_solvent(int slvmax, const int* tagpt, const int* numsite,
                                const real_t* invcl) {
   return get().prepare_solvent(slvmax, tagpt, numsite, mol_begin_index, sitepos, invcl) ? 0 : 1;
 }
+
+// For the tests: -1 = as suits the execution space, 0 = the solute
+// slots one by one, 1 = many at a time.
+void ermod_recp_set_solute_grids_together(int mode) { solute_grids_mode() = mode; }
 
 void ermod_recp_prepare_solute_soln(int maxdst, const int* sltlist, const int* numsite,
                                     const int* mol_begin_index, const real_t* sitepos,

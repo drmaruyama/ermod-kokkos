@@ -105,11 +105,33 @@ void* make_plan(const char* where, int n1, int n2, int n3, bool forward) {
   }
 }
 
+// ---- the same transforms for several grids at once: one more index,
+// the last one, counts the grids (the slowest one in memory, so the
+// grids lie one after the other as they do in cnvslt)
+using RealBatch = ermod::ResidentView<real_t****>;
+using ComplexBatch = ermod::ResidentView<complex_t****>;
+using PlanBatchR2C = KokkosFFT::Plan<ermod::ExecSpace, RealBatch, ComplexBatch, 3>;
+using PlanBatchC2R = KokkosFFT::Plan<ermod::ExecSpace, ComplexBatch, RealBatch, 3>;
+
+struct FftBatch {
+  int n1, n2, n3, nbatch;
+  std::unique_ptr<PlanBatchR2C> r2c;
+  std::unique_ptr<PlanBatchC2R> c2r;
+};
+
+std::vector<std::unique_ptr<FftBatch>>& batch_registry() {
+  static std::vector<std::unique_ptr<FftBatch>> plans;
+  return plans;
+}
+
 }  // namespace
 
 namespace ermod {
 
-void fft_destroy_all() { registry().clear(); }
+void fft_destroy_all() {
+  registry().clear();
+  batch_registry().clear();
+}
 
 }  // namespace ermod
 
@@ -150,6 +172,62 @@ void ermod_fft_c2r(void* handle, void* in, ermod::real_t* out) {
     Kokkos::fence("ermod::fft_c2r");
   } catch (const std::exception& e) {
     fail("ermod_fft_c2r", e);
+  }
+}
+
+// Plans for both directions for nbatch grids of (n1, n2, n3) at once.
+// "real_grids" (n1, n2, n3, nbatch) and "complex_grids"
+// (n1/2 + 1, n2, n3, nbatch) are arrays of that shape in the memory of
+// the execution space, such as those the transforms will be given; the
+// plans are made for them, their contents do not matter. The same
+// plans are returned when asked for again.
+void* ermod_fft_batch_plan(int n1, int n2, int n3, int nbatch, ermod::real_t* real_grids,
+                           void* complex_grids) {
+  for (const auto& b : batch_registry())
+    if (b->n1 == n1 && b->n2 == n2 && b->n3 == n3 && b->nbatch == nbatch) return b.get();
+  try {
+    auto fft = std::make_unique<FftBatch>();
+    fft->n1 = n1;
+    fft->n2 = n2;
+    fft->n3 = n3;
+    fft->nbatch = nbatch;
+    const RealBatch r(real_grids, n1, n2, n3, nbatch);
+    const ComplexBatch c(static_cast<complex_t*>(complex_grids), n1 / 2 + 1, n2, n3, nbatch);
+    fft->r2c = std::make_unique<PlanBatchR2C>(ermod::ExecSpace(), r, c, KokkosFFT::Direction::forward, fft_axes);
+    fft->c2r = std::make_unique<PlanBatchC2R>(ermod::ExecSpace(), c, r, KokkosFFT::Direction::backward, fft_axes);
+    Kokkos::fence("ermod::fft::batch_plan");
+    void* handle = fft.get();
+    batch_registry().push_back(std::move(fft));
+    return handle;
+  } catch (const std::exception& e) {
+    fail("ermod_fft_batch_plan", e);
+  }
+}
+
+// in (n1, n2, n3, nbatch) real -> out (n1/2 + 1, n2, n3, nbatch) complex
+void ermod_fft_batch_r2c(void* handle, ermod::real_t* in, void* out) {
+  try {
+    const FftBatch& fft = *static_cast<FftBatch*>(handle);
+    const RealBatch r(in, fft.n1, fft.n2, fft.n3, fft.nbatch);
+    const ComplexBatch c(static_cast<complex_t*>(out), fft.n1 / 2 + 1, fft.n2, fft.n3, fft.nbatch);
+    KokkosFFT::execute(*fft.r2c, r, c, KokkosFFT::Normalization::none);
+    Kokkos::fence("ermod::fft_batch_r2c");
+  } catch (const std::exception& e) {
+    fail("ermod_fft_batch_r2c", e);
+  }
+}
+
+// in (n1/2 + 1, n2, n3, nbatch) complex -> out (n1, n2, n3, nbatch)
+// real, not normalized. The input may be overwritten.
+void ermod_fft_batch_c2r(void* handle, void* in, ermod::real_t* out) {
+  try {
+    const FftBatch& fft = *static_cast<FftBatch*>(handle);
+    const ComplexBatch c(static_cast<complex_t*>(in), fft.n1 / 2 + 1, fft.n2, fft.n3, fft.nbatch);
+    const RealBatch r(out, fft.n1, fft.n2, fft.n3, fft.nbatch);
+    KokkosFFT::execute(*fft.c2r, c, r, KokkosFFT::Normalization::none);
+    Kokkos::fence("ermod::fft_batch_c2r");
+  } catch (const std::exception& e) {
+    fail("ermod_fft_batch_c2r", e);
   }
 }
 

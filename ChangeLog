@@ -27,6 +27,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * On a GPU the correlation matrix is updated element by element,
     so that no single thread carries most of the work. The values are
     the same.
+    * On a GPU the potential grids of the solute configurations
+    (insertions) of a frame are made together, with one kernel and one
+    batched transform, instead of half a dozen kernels per
+    configuration.
     * cmake and erdst warn when the program is built without
     optimization.
     * Environment variable ERMOD_DEBUG: prints the terms of the
