@@ -90,8 +90,8 @@ the parts that use them is left for the work on performance.
 
 ## Tests
 
-`ctest --test-dir <build directory> --output-on-failure` runs them: 16
-tests, 17 with MPI.
+`ctest --test-dir <build directory> --output-on-failure` runs them: 23
+tests, 24 with MPI.
 
 - `test_realcal`, `test_realspace`, `test_fft`, `test_recpcal`,
   `test_reciprocal`, `test_engproc`, `test_device_data` : the kernels
@@ -114,6 +114,16 @@ tests, 17 with MPI.
   move it to the next bin.
 - `run_soln_processes` (with MPI) : the solution system must give the
   same result with one process and with two.
+- `run_<system>_device_paths` : the same runs with the environment
+  variable `ERMOD_DEVICE_PATHS=1`. Three steps exist in two forms that
+  give the same result, one for a single thread on the host and one
+  for a device with many threads: the correlation matrix (by columns,
+  or by pairs of bins), the potential grids of the solute
+  configurations (one by one, or in batches), and the bins of the
+  energies (found on the host, or by a kernel). Kokkos Serial uses the
+  first forms and everything else the second; `ERMOD_DEVICE_PATHS`
+  (0 or 1) overrides the choice, so that the forms meant for a GPU are
+  run where there is none.
 
 After a change that is meant to alter results, the references are
 renewed by copying `aveuv.tt`, `weight_*`, `uvrange.tt` and `flcuv.tt`

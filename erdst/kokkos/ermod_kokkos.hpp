@@ -66,6 +66,15 @@ void reciprocal_release();
 // (engproc.cpp). Called before Kokkos is finalized.
 void engproc_release();
 
+// Several steps exist in two forms that give the same result: one for
+// a single thread on the host and one for a device with many threads
+// (see engproc.cpp, reciprocal.cpp and the binning of the energies).
+// True if the forms for many threads are to be used: everywhere but
+// with Kokkos Serial. The environment variable ERMOD_DEVICE_PATHS
+// overrides this (0: never, anything else: always), so that the forms
+// meant for a GPU can be run, and tested, without one.
+bool many_thread_paths();
+
 // Release the device scratch arrays of the real-space kernels
 // (realcal.cpp). Called before Kokkos is finalized.
 void realcal_release();

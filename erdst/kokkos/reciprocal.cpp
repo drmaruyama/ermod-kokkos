@@ -96,10 +96,7 @@ int& solute_grids_mode() {
 }
 bool solute_grids_together() {
   if (solute_grids_mode() >= 0) return solute_grids_mode() != 0;
-#if defined(KOKKOS_ENABLE_SERIAL)
-  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) return false;
-#endif
-  return true;
+  return ermod::many_thread_paths();
 }
 
 class Reciprocal {

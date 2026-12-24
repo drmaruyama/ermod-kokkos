@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include "constants.hpp"
+#include "energy_mesh.hpp"
 #include "ermod_kokkos.hpp"
 
 using R = ermod::real_t;
@@ -41,6 +43,9 @@ void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
 void ermod_ecorr_update(int ermax, int nconf, const double* weight, const int* first, const int* bin,
                         const int* count, double* ecorr);
 void ermod_ecorr_set_method(int method);
+void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_stride, const double* uvcrd,
+                       const int* uvmax, const int* uvsoft, const int* region_idx, const int* region_pecore,
+                       const int* species, int maxdst, int slvmax, const R* uvengy, int* bins);
 void ermod_residual_ene_soln(int maxdst, int slvmax, int nummol, R screen, R volume, const int* sltlist,
                              const int* tagpt, const R* mol_charge, R* uvengy);
 void ermod_residual_ene_refs(int tagslt, int maxdst, int slvmax, int nummol, R screen, R volume,
@@ -203,6 +208,96 @@ int main(int argc, char** argv) {
       ermod_uvengy_clear(slvmax, maxdst, d_uv.data());
       for (int q = 0; q < slvmax * maxdst; ++q) uv_want[q] = R(0);
       check("uvengy_clear", to_host(d_uv), uv_want);
+    }
+
+    // ---- the bins found on the device: where one is given, it is the
+    // bin the host finds (ermod::getiduv), and never one for which the
+    // host has more to do; and one is given for nearly every energy
+    {
+      // a mesh of two species: five linearly graduated regions, then,
+      // for the second species only, bins of equal ratio
+      ermod::EnergyMesh m;
+      m.numslv = 2;
+      const int stride = ermod::EnergyMesh::regions + 2;
+      m.region_idx.assign(stride * 3, 0);
+      m.region_pecore.assign(3, 0);
+      const double edge[6] = {-20.0, -0.2, 0.0, 0.3, 1.5, 20.0};
+      const int nbin[5] = {99, 20, 300, 60, 37};
+      for (int pti = 1; pti <= 2; ++pti) {
+        const int ncore = (pti == 2) ? 40 : 0;
+        int* ridx = &m.region_idx[stride * pti];
+        int n = 0;
+        ridx[0] = 1;
+        for (int r = 0; r < 5; ++r) {
+          for (int j = 0; j < nbin[r]; ++j) m.uvcrd.push_back(edge[r] + (edge[r + 1] - edge[r]) * j / nbin[r]);
+          n += nbin[r];
+          ridx[r + 1] = n + 1;
+        }
+        // the last coordinate: the edge of the linear part, or the end
+        // of the bins of equal ratio
+        const double top = 1.0e6;
+        for (int j = 0; j < ncore; ++j) m.uvcrd.push_back(edge[5] * std::pow(top / edge[5], double(j) / ncore));
+        m.uvcrd.push_back(ncore ? top : edge[5]);
+        n += ncore + 1;
+        ridx[6] = n;
+        m.region_pecore[pti] = ncore;
+        m.uvmax.push_back(n);
+        m.uvsoft.push_back(nbin[0] + nbin[1] + nbin[2] + nbin[3] + nbin[4]);
+      }
+      m.ermax = int(m.uvcrd.size());
+
+      const int slvmax = 23, maxdst = 400;
+      std::vector<int> species(slvmax);
+      for (int k = 0; k < slvmax; ++k) species[k] = (k == 5) ? 0 : 1 + k % 2;  // slot 5: the solute
+      std::vector<R> uv(slvmax * maxdst);
+      for (int q = 0; q < slvmax * maxdst; ++q) {
+        const int kind = q % 10;
+        const double x = U(rng);
+        const std::vector<double>& c = m.uvcrd;
+        const double at = c[std::size_t(x * (c.size() - 1))];
+        R v;
+        if (kind < 4) v = R(-19.9 + 39.8 * x);                    // the linear part
+        else if (kind < 6) v = R(-0.2 + 0.5 * x);                 // its finest bins
+        else if (kind == 6) v = R(20.0 * std::pow(4.0e4, x));     // equal ratios (second species)
+        else if (kind == 7) v = R(at);                            // on an edge
+        else if (kind == 8) v = std::nextafter(R(at), R(x < 0.5 ? -1e30 : 1e30));  // next to one
+        else v = R(x < 0.3 ? -25.0 : x < 0.6 ? 3.0e7 : 20.0);     // outside, and at the end of the linear part
+        uv[q] = v;
+      }
+      auto d_uv = to_device("uvengy", uv);
+      for (int variant = 0; variant < 4; ++variant) {
+        const bool soln = (variant % 2 == 1);
+        m.regular = (variant < 2);
+        std::vector<int> bins(slvmax * maxdst, -7);
+        auto d_bins = to_device("bins", bins);
+        ermod_energy_bins(soln ? 1 : 0, m.regular ? 1 : 0, m.numslv, m.ermax, stride, m.uvcrd.data(), m.uvmax.data(),
+                          m.uvsoft.data(), m.region_idx.data(), m.region_pecore.data(), species.data(), maxdst,
+                          slvmax, d_uv.data(), d_bins.data());
+        bins = to_host(d_bins);
+        int given = 0, wrong = 0, plain = 0, plain_given = 0;
+        for (int q = 0; q < slvmax * maxdst; ++q) {
+          const int pti = species[q % slvmax];
+          int iduv = 0;
+          bool top = false;
+          const ermod::MeshStatus st =
+              (pti > 0) ? ermod::getiduv(m, soln ? ermod::SLT_SOLN : ermod::SLT_REFS_RIGID, pti, uv[q], iduv, top)
+                        : ermod::MeshStatus::eng_bug;
+          if (bins[q] != 0) {
+            ++given;
+            if (bins[q] < 0 || st != ermod::MeshStatus::ok || top || iduv != bins[q]) ++wrong;
+          }
+          // an energy in the linear part, away from the edges: no reason not to give its bin
+          if (q % 10 < 4 && pti > 0) {
+            ++plain;
+            if (bins[q] != 0) ++plain_given;
+          }
+        }
+        const bool ok = (wrong == 0) && (plain_given > plain - plain / 1000 - 2);
+        if (!ok) ++nfail;
+        std::printf("energy_bins %-8s %-9s %5d of %5d given, %d wrong; ordinary energies: %d of %d given  %s\n",
+                    soln ? "solution" : "refs", m.regular ? "regular" : "read mesh", given, slvmax * maxdst, wrong,
+                    plain_given, plain, ok ? "ok" : "FAIL");
+      }
     }
     ermod::engproc_release();  // the lists of ecorr_update on the device
   }

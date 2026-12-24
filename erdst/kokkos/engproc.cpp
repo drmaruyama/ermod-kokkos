@@ -87,6 +87,16 @@ void to_device(const ermod::DeviceView<T*>& view, const T* host, const int n) {
 
 }  // namespace
 
+// Device copies of the mesh for ermod_energy_bins.
+struct BinScratch {
+  ermod::DeviceView<double*> uvcrd;
+  ermod::DeviceView<int*> first, uvmax, uvsoft, region_idx, region_pecore, species;
+};
+BinScratch& bin_scratch() {
+  static BinScratch s;
+  return s;
+}
+
 // How ermod_ecorr_update goes through the matrix: 0 = as suits the
 // execution space, 1 = by columns, 2 = by pairs of bins. 1 and 2 are
 // for the tests.
@@ -96,7 +106,10 @@ int& corr_method() {
 }
 
 namespace ermod {
-void engproc_release() { corr_scratch() = CorrScratch(); }
+void engproc_release() {
+  corr_scratch() = CorrScratch();
+  bin_scratch() = BinScratch();
+}
 }  // namespace ermod
 
 extern "C" {
@@ -205,12 +218,7 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
 
   // ---- which way
   bool by_pairs = (corr_method() == 2);
-  if (corr_method() == 0) {
-    by_pairs = true;
-#if defined(KOKKOS_ENABLE_SERIAL)
-    if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) by_pairs = false;
-#endif
-  }
+  if (corr_method() == 0) by_pairs = ermod::many_thread_paths();
   // the bins occupied in some configuration: only these rows and
   // columns of the matrix change
   std::vector<int> active;
@@ -287,6 +295,120 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
         ecorr(iduvp, iduv) = sum;
       });
   Kokkos::fence("ermod::ecorr_update");
+}
+
+// Bins of the solute-solvent energies, for the histograms:
+//   bins(k, cnt) = bin of uvengy(k, cnt) in the mesh of the species of
+//                  solvent slot k, counted from 1 over all species
+//                  (iduv of ermod::getiduv), or 0.
+// 0 means "let the host find it": the host then calls getiduv as it
+// always did. That is the answer whenever the host would do more than
+// return a bin (an energy outside the mesh or in its last bin, a slot
+// that is not a solvent molecule), and whenever the position worked
+// out here is within 1e-6 of a whole number, where the last bit of the
+// arithmetic -- fused multiply-add, the logarithm of the device --
+// could decide the bin. A bin given here is therefore the bin the host
+// finds, and the histograms are the same to the last bit.
+//
+// Host arrays: the mesh (see ermod::EnergyMesh) and
+//   species (slvmax)  species of the solvent molecule of every slot,
+//                     0 for the solute
+// On the device: uvengy (slvmax, maxdst) and bins (slvmax, maxdst).
+void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_stride,
+                       const double* uvcrd_host, const int* uvmax_host, const int* uvsoft_host,
+                       const int* region_idx_host, const int* region_pecore_host,
+                       const int* species_host, int maxdst, int slvmax,
+                       const ermod::real_t* uvengy_p, int* bins_p) {
+  if (maxdst <= 0 || slvmax <= 0) return;
+  const std::int64_t npair = static_cast<std::int64_t>(maxdst) * slvmax;
+
+  // ---- the mesh and the species, host -> device (small)
+  BinScratch& scratch = bin_scratch();
+  CorrScratch::grow(scratch.uvcrd, "ermod::bins::uvcrd", ermax);
+  CorrScratch::grow(scratch.first, "ermod::bins::first", numslv);
+  CorrScratch::grow(scratch.uvmax, "ermod::bins::uvmax", numslv);
+  CorrScratch::grow(scratch.uvsoft, "ermod::bins::uvsoft", numslv);
+  CorrScratch::grow(scratch.region_idx, "ermod::bins::region_idx", static_cast<std::size_t>(region_stride) * (numslv + 1));
+  CorrScratch::grow(scratch.region_pecore, "ermod::bins::region_pecore", static_cast<std::size_t>(numslv) + 1);
+  CorrScratch::grow(scratch.species, "ermod::bins::species", slvmax);
+  std::vector<int> first_host(numslv, 0);
+  for (int q = 1; q < numslv; ++q) first_host[q] = first_host[q - 1] + uvmax_host[q - 1];
+  to_device(scratch.uvcrd, uvcrd_host, ermax);
+  to_device(scratch.first, first_host.data(), numslv);
+  to_device(scratch.uvmax, uvmax_host, numslv);
+  to_device(scratch.uvsoft, uvsoft_host, numslv);
+  to_device(scratch.region_idx, region_idx_host, region_stride * (numslv + 1));
+  to_device(scratch.region_pecore, region_pecore_host, numslv + 1);
+  to_device(scratch.species, species_host, slvmax);
+  const ermod::DeviceView<const double*> uvcrd = scratch.uvcrd;
+  const ermod::DeviceView<const int*> first = scratch.first, uvmax = scratch.uvmax, uvsoft = scratch.uvsoft,
+                                      region_idx = scratch.region_idx, region_pecore = scratch.region_pecore,
+                                      species = scratch.species;
+
+  const ResidentView<const ermod::real_t**> uvengy(uvengy_p, slvmax, maxdst);
+  const ResidentView<int**> bins(bins_p, slvmax, maxdst);
+  Kokkos::parallel_for(
+      "ermod::energy_bins", Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, npair),
+      KOKKOS_LAMBDA(const std::int64_t idx) {
+        const int cnt = static_cast<int>(idx / slvmax);
+        const int k = static_cast<int>(idx - static_cast<std::int64_t>(cnt) * slvmax);
+        bins(k, cnt) = 0;
+        const int pti = species(k);
+        if (pti <= 0 || pti > numslv) return;
+        const int idmin = first(pti - 1), n = uvmax(pti - 1);
+        if (n <= 0) return;
+        const ermod::real_t v = uvengy(k, cnt);
+        // the comparisons are those of ermod::direct_bin_lookup and
+        // ermod::binsearch; a comparison gives the same answer anywhere
+        if (!(v >= uvcrd(idmin)) || !(v <= uvcrd(idmin + n - 1))) return;  // outside the mesh, or not a number
+
+        int idpti = 0;
+        if (regular != 0) {
+          const double vv = static_cast<double>(v);
+          const int nregions = (region_pecore(pti) > 0) ? 6 : 5;
+          for (int regn = 1; regn <= nregions; ++regn) {
+            const int minrg = region_idx(region_stride * pti + regn - 1);
+            const int upper = region_idx(region_stride * pti + regn);
+            const int maxrg = (upper < n) ? upper : n;
+            if (maxrg <= minrg) continue;
+            if (vv <= uvcrd(idmin + maxrg - 1) || regn == nregions) {
+              if (minrg < 1) return;
+              const double lo = uvcrd(idmin + minrg - 1), hi = uvcrd(idmin + maxrg - 1);
+              double pos;
+              if (regn <= 5)
+                pos = static_cast<double>(minrg) + (vv - lo) / (hi - lo) * static_cast<double>(maxrg - minrg);
+              else
+                pos = static_cast<double>(minrg) +
+                      Kokkos::log(vv / lo) / Kokkos::log(hi / lo) * static_cast<double>(maxrg - minrg);
+              // far from a whole number only
+              if (!(pos > -1.0e9 && pos < 1.0e9)) return;
+              const double frac = pos - Kokkos::floor(pos);
+              if (!(frac > 1.0e-6 && frac < 1.0 - 1.0e-6)) return;
+              int at = static_cast<int>(pos);
+              if (at < minrg) at = minrg;
+              if (at > maxrg - 1) at = maxrg - 1;
+              idpti = at;
+              break;
+            }
+          }
+        } else {
+          int rmin = 1, rmax = n + 1;
+          while (rmax - rmin > 1) {
+            const int rmid = (rmin + rmax - 1) >> 1;
+            if (v > uvcrd(idmin + rmid - 1))
+              rmin = rmid + 1;
+            else
+              rmax = rmid + 1;
+          }
+          idpti = rmin - 1;
+        }
+        // the host has more to do below the mesh, in the last bin and,
+        // in the solution, beyond the linearly graduated part
+        if (idpti <= 0 || idpti >= n) return;
+        if (soln != 0 && idpti > uvsoft(pti - 1)) return;
+        bins(k, cnt) = idmin + idpti;
+      });
+  Kokkos::fence("ermod::energy_bins");
 }
 
 // residual_ene: for cnt = 1..maxdst, k = 1..slvmax, subtracts from

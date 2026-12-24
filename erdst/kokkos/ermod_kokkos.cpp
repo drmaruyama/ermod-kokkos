@@ -16,8 +16,26 @@
 
 #include "ermod_kokkos.hpp"
 
+#include <cstdlib>
+#include <type_traits>
 #include <cstdint>
 #include <iostream>
+
+namespace ermod {
+
+bool many_thread_paths() {
+  static const int choice = [] {
+    const char* env = std::getenv("ERMOD_DEVICE_PATHS");
+    if (env != nullptr && env[0] != '\0') return (env[0] == '0' && env[1] == '\0') ? 0 : 1;
+#if defined(KOKKOS_ENABLE_SERIAL)
+    if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) return 0;
+#endif
+    return 1;
+  }();
+  return choice != 0;
+}
+
+}  // namespace ermod
 
 extern "C" {
 
@@ -51,6 +69,10 @@ void ermod_kokkos_initialize(int device_id, int verbose) {
               << 8 * sizeof(ermod::real_t) << " bit" << std::endl;
   }
 }
+
+// 1 if the forms of the algorithms for many threads are in use
+// (ermod::many_thread_paths)
+int ermod_many_thread_paths() { return ermod::many_thread_paths() ? 1 : 0; }
 
 // Must be called before MPI_Finalize, after every view has been freed.
 void ermod_kokkos_finalize() {

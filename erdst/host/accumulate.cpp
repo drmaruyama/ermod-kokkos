@@ -189,7 +189,7 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
                                   real_t* flceng, real_t* slnuv, real_t* minuv, real_t* maxuv,
                                   double* edens, double* eself, Totals& totals, double& engnmfc,
                                   int& where_pti, real_t& where_engval, int& top_pti,
-                                  real_t& top_engval) {
+                                  real_t& top_engval, const int* bins) {
   using S = AccumulateStatus;
   const real_t warn_threshold = ERMOD_WP(1.0e3);
   where_pti = -1;
@@ -264,9 +264,11 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
     if (pti <= 0) return S::eng_cns;
 
     const real_t pairep = uvengy[k];
-    int iduv = 0;
-    const S st = bin_of(pti, pairep, iduv);
-    if (st != S::ok) return st;
+    int iduv = (bins != nullptr) ? bins[k] : 0;
+    if (iduv <= 0) {
+      const S st = bin_of(pti, pairep, iduv);
+      if (st != S::ok) return st;
+    }
 
     insdst[iduv - 1] = insdst[iduv - 1] + 1;
     flceng[pti - 1] = flceng[pti - 1] + pairep;

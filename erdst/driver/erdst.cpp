@@ -63,6 +63,10 @@ void ermod_dev_to_device(void* host);
 void ermod_dev_to_host(void* host);
 void* ermod_dev_ptr(void* host);
 void ermod_uvengy_clear(int slvmax, int maxdst, real_t* uvengy);
+int ermod_many_thread_paths();
+void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_stride, const double* uvcrd,
+                       const int* uvmax, const int* uvsoft, const int* region_idx, const int* region_pecore,
+                       const int* species, int maxdst, int slvmax, const real_t* uvengy, int* bins);
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
@@ -306,6 +310,12 @@ class Erdst {
   std::vector<int> tagpt_;          // (slvmax) molecules in the trajectory
   std::vector<real_t> uvengy0_;     // (maxdst) self-energy
   std::vector<real_t> uvengy_;      // (slvmax, maxdst) with each molecule
+  // the bins of uvengy found on the device (0: not found there), when
+  // the device has many threads; see ermod_energy_bins
+  bool device_bins_ = false;
+  std::vector<int> bins_;           // (slvmax, maxdst)
+  std::vector<int> bin_species_;    // (slvmax) species of the molecule of every slot
+  void find_bins();
   std::vector<char> skipcond_;      // (maxdst) solute outside the region
   std::vector<real_t> flceng_;      // (numslv, maxdst) with each species
   std::vector<int> flceng_stored_;  // (maxdst)
@@ -668,6 +678,12 @@ void Erdst::engconst(const int stnum) {
     insdst_.assign(m_.ermax, 0);
     dev_create(tagpt_);
     dev_create(uvengy_);
+    device_bins_ = (ermod_many_thread_paths() != 0);
+    if (device_bins_) {
+      bins_.assign(static_cast<std::size_t>(slvmax_) * maxdst_, 0);
+      bin_species_.assign(slvmax_, 0);
+      dev_create(bins_);
+    }
     frame_arrays_ready_ = true;
   }
   for (int k = 0; k < slvmax_; ++k) tagpt_[k] = tplst[k];
@@ -714,6 +730,7 @@ void Erdst::engconst(const int stnum) {
       watch_.to(Stopwatch::copy);
       dev_to_host(uvengy_);
       watch_.to(Stopwatch::accumulate);
+      find_bins();
       correlation_clear();
       for (int cnt = 1; cnt <= maxdst_; ++cnt) {
         if (skipcond_[cnt - 1]) continue;
@@ -727,6 +744,7 @@ void Erdst::engconst(const int stnum) {
       watch_.to(Stopwatch::copy);
       dev_to_host(uvengy_);
       watch_.to(Stopwatch::accumulate);
+      find_bins();
       correlation_clear();
       for (int cnt = 1; cnt <= maxdst_; ++cnt) update_histogram(cnt);
     }
@@ -897,6 +915,17 @@ void Erdst::get_uv_energy_refs(const int stnum) {
   }
 }
 
+// The bins of all the energies of the frame, on the device; the host
+// then only counts (update_histogram).
+void Erdst::find_bins() {
+  if (!device_bins_) return;
+  for (int k = 0; k < slvmax_; ++k) bin_species_[k] = m_.uvspec[tagpt_[k] - 1];
+  ermod_energy_bins(soln() ? 1 : 0, m_.regular ? 1 : 0, m_.numslv, m_.ermax, EnergyMesh::regions + 2,
+                    m_.uvcrd.data(), m_.uvmax.data(), m_.uvsoft.data(), m_.region_idx.data(),
+                    m_.region_pecore.data(), bin_species_.data(), maxdst_, slvmax_, dev(uvengy_), dev(bins_));
+  dev_to_host(bins_);
+}
+
 // engproc::update_histogram
 void Erdst::update_histogram(const int cnt) {
   double engnmfc = 0;
@@ -908,7 +937,8 @@ void Erdst::update_histogram(const int cnt) {
       p_, t_, m_, stat_weight_system_, stat_weight_solute_, volume_, uvengy0_[cnt - 1],
       &uvengy_[static_cast<std::size_t>(slvmax_) * (cnt - 1)], slvmax_, tagpt_.data(), tagslt_, insdst_.data(),
       &flceng_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)], slnuv_.data(), minuv_.data(), maxuv_.data(),
-      edens_.data(), eself_.data(), totals_, engnmfc, where_pti, where_engval, top_pti, top_engval);
+      edens_.data(), eself_.data(), totals_, engnmfc, where_pti, where_engval, top_pti, top_engval,
+      device_bins_ ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr);
 
   auto show = [](const real_t engval, const int pti) {
     std::printf("  energy of %s for %s-th species\n", fortran::G(static_cast<double>(engval), 12, 4).c_str(),

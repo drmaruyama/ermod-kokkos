@@ -199,6 +199,21 @@ foreach(kind soln refs wsys perm fsol wins flex)
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_erdst.cmake)
   list(APPEND ERMOD_RUN_TESTS run_${kind})
 endforeach()
+# The same with the forms of the algorithms that are meant for a GPU
+# (kokkos/ermod_kokkos.hpp, many_thread_paths), so that these are
+# tested where there is none.
+set(ERMOD_RUN_TESTS_DEVICE_PATHS "")
+foreach(kind soln refs wsys perm fsol wins flex)
+  add_test(NAME run_${kind}_device_paths
+    COMMAND ${ERMOD_RUN_TEST} -DKIND=${kind}
+      -DWORK=${CMAKE_CURRENT_BINARY_DIR}/run_${kind}_device_paths
+      -DREFERENCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/${ERMOD_TEST_REFERENCE}/${kind}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_erdst.cmake)
+  list(APPEND ERMOD_RUN_TESTS_DEVICE_PATHS run_${kind}_device_paths)
+endforeach()
+set_tests_properties(${ERMOD_RUN_TESTS_DEVICE_PATHS} PROPERTIES
+  ENVIRONMENT "ERMOD_PLUGINS=${ERMOD_VMDPLUGIN_DIR}/libexec;ERMOD_DEVICE_PATHS=1")
+
 if(ERMOD_ENABLE_MPI)
   # the solution system must not depend on the number of processes
   add_test(NAME run_soln_processes
