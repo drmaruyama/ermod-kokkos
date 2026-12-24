@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
@@ -39,6 +40,7 @@ void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
 void ermod_ecorr_update(int ermax, int nconf, const double* weight, const int* first, const int* bin,
                         const int* count, double* ecorr);
+void ermod_ecorr_set_method(int method);
 void ermod_residual_ene_soln(int maxdst, int slvmax, int nummol, R screen, R volume, const int* sltlist,
                              const int* tagpt, const R* mol_charge, R* uvengy);
 void ermod_residual_ene_refs(int tagslt, int maxdst, int slvmax, int nummol, R screen, R volume,
@@ -126,8 +128,26 @@ int main(int argc, char** argv) {
           }
         }
       }
-      ermod_ecorr_update(ermax, nconf, weight.data(), first.data(), bin.data(), count.data(), d_ecorr.data());
+      // the two ways through the matrix, from the same start: the
+      // same bits (0: the way that suits this execution space)
+      const std::vector<double> before = to_host(d_ecorr);
+      std::vector<double> by_columns, by_pairs;
+      for (int method = 2; method >= 0; --method) {
+        auto d_work = to_device("ecorr_work", before);
+        ermod_ecorr_set_method(method);
+        ermod_ecorr_update(ermax, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
+        ermod_ecorr_set_method(0);
+        if (method == 2) by_pairs = to_host(d_work);
+        if (method == 1) by_columns = to_host(d_work);
+        if (method == 0) Kokkos::deep_copy(d_ecorr, d_work);
+      }
       check(round == 0 ? "ecorr_update" : "ecorr_update, again", to_host(d_ecorr), want);
+      const std::vector<double> chosen = to_host(d_ecorr);
+      const bool same = (std::memcmp(by_columns.data(), by_pairs.data(), by_pairs.size() * sizeof(double)) == 0) &&
+                        (std::memcmp(by_columns.data(), chosen.data(), chosen.size() * sizeof(double)) == 0);
+      std::printf("%-28s by columns and by pairs: %s\n", round == 0 ? "ecorr_update" : "ecorr_update, again",
+                  same ? "same bits  ok" : "DIFFERENT  FAIL");
+      if (!same) ++nfail;
     }
 
     ermod_ecorr_divide(ermax, divisor, d_ecorr.data());

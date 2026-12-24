@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -49,6 +50,11 @@ int flat_size(const int n1, const int n2) {
 struct CorrScratch {
   ermod::DeviceView<double*> weight;
   ermod::DeviceView<int*> first, bin, count, col_first, col_conf, col_count;
+  // for the "pairs" method: the bins occupied in some configuration,
+  // the place of every list entry's bin among them, and the table
+  // (configuration, occupied bin) of the molecules in the bin
+  ermod::DeviceView<int*> active, slot;
+  ermod::DeviceView<int**> dense;
 
   template <class V>
   static void grow(V& view, const char* name, const std::size_t n) {
@@ -80,6 +86,14 @@ void to_device(const ermod::DeviceView<T*>& view, const T* host, const int n) {
 }
 
 }  // namespace
+
+// How ermod_ecorr_update goes through the matrix: 0 = as suits the
+// execution space, 1 = by columns, 2 = by pairs of bins. 1 and 2 are
+// for the tests.
+int& corr_method() {
+  static int method = 0;
+  return method;
+}
 
 namespace ermod {
 void engproc_release() { corr_scratch() = CorrScratch(); }
@@ -136,9 +150,24 @@ void ermod_ecorr_divide(int ermax, double divisor, double* ecorr_p) {
 // in ascending order, with count(...) molecules in each. All arrays
 // are on the host; indices start from 0.
 //
-// One thread per column q, the only writer of that column; it walks
-// through the configurations that occupy bin q. That list per column
-// is made here.
+// Two ways to go through the matrix, with the same terms in the same
+// order for every element, hence the same result:
+//
+//   by columns: one thread per column q, which walks through the
+//     configurations that occupy bin q and, for each, through the bins
+//     it occupies. Nothing but the additions themselves is done; the
+//     way for a single thread (Kokkos Serial).
+//   by pairs: one thread per element (p, q) of the bins occupied in
+//     at least one configuration, which walks through the
+//     configurations that occupy bin q and looks up in a table whether
+//     they occupy bin p as well. More look-ups than additions, but no
+//     thread has more to do than the number of configurations, while
+//     by columns the thread of a bin occupied in every configuration
+//     does a large part of all the work alone; the way for a GPU.
+//
+// The list of configurations per column is made here.
+void ermod_ecorr_set_method(int method) { corr_method() = method; }
+
 void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int* first_p,
                         const int* bin_p, const int* count_p, double* ecorr_p) {
   if (ermax <= 0 || nconf <= 0) return;
@@ -173,20 +202,89 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
                                       ccount = scratch.col_count;
 
   const ResidentView<double**> ecorr(ecorr_p, ermax, ermax);
+
+  // ---- which way
+  bool by_pairs = (corr_method() == 2);
+  if (corr_method() == 0) {
+    by_pairs = true;
+#if defined(KOKKOS_ENABLE_SERIAL)
+    if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) by_pairs = false;
+#endif
+  }
+  // the bins occupied in some configuration: only these rows and
+  // columns of the matrix change
+  std::vector<int> active;
+  if (by_pairs) {
+    for (int q = 0; q < ermax; ++q)
+      if (col_first[q + 1] > col_first[q]) active.push_back(q);
+  }
+  const int nactive = static_cast<int>(active.size());
+  // the table of the pairs method must be of a reasonable size
+  const std::size_t dense_bytes = static_cast<std::size_t>(nconf) * nactive * sizeof(int);
+  if (dense_bytes > (std::size_t(1) << 30)) by_pairs = false;
+
+  if (!by_pairs) {
+    Kokkos::parallel_for(
+        "ermod::ecorr_update", Kokkos::RangePolicy<ermod::ExecSpace>(0, ermax),
+        KOKKOS_LAMBDA(const int iduv) {
+          for (int e = cfirst(iduv); e < cfirst(iduv + 1); ++e) {
+            const int c = cconf(e);
+            // as in Fortran: engnmfc * real(k) * real(q), with the counts
+            // converted through single precision
+            const double wk = weight(c) * static_cast<double>(static_cast<float>(ccount(e)));
+            for (int r = first(c); r < first(c + 1); ++r) {
+              const int iduvp = bin(r);
+              ecorr(iduvp, iduv) =
+                  ecorr(iduvp, iduv) + wk * static_cast<double>(static_cast<float>(count(r)));
+            }
+          }
+        });
+    Kokkos::fence("ermod::ecorr_update");
+    return;
+  }
+
+  // ---- by pairs: dense(c, a) = molecules in the a-th occupied bin in
+  // configuration c
+  {
+    std::vector<int> place(ermax, -1), slot(nent);
+    for (int a = 0; a < nactive; ++a) place[active[a]] = a;
+    for (int e = 0; e < nent; ++e) slot[e] = place[bin_p[e]];
+    CorrScratch::grow(scratch.active, "ermod::ecorr::active", nactive);
+    CorrScratch::grow(scratch.slot, "ermod::ecorr::slot", nent);
+    to_device(scratch.active, active.data(), nactive);
+    to_device(scratch.slot, slot.data(), nent);
+  }
+  if (scratch.dense.extent(0) != static_cast<std::size_t>(nconf) ||
+      scratch.dense.extent(1) < static_cast<std::size_t>(nactive)) {
+    scratch.dense = ermod::DeviceView<int**>();
+    scratch.dense = ermod::DeviceView<int**>(
+        Kokkos::view_alloc(std::string("ermod::ecorr::dense"), Kokkos::WithoutInitializing), nconf,
+        nactive + nactive / 4);
+  }
+  const ermod::DeviceView<int**> dense = scratch.dense;
+  const ermod::DeviceView<const int*> act = scratch.active, slot = scratch.slot;
+  Kokkos::deep_copy(dense, 0);
   Kokkos::parallel_for(
-      "ermod::ecorr_update", Kokkos::RangePolicy<ermod::ExecSpace>(0, ermax),
-      KOKKOS_LAMBDA(const int iduv) {
+      "ermod::ecorr_update::table", Kokkos::RangePolicy<ermod::ExecSpace>(0, nconf),
+      KOKKOS_LAMBDA(const int c) {
+        for (int r = first(c); r < first(c + 1); ++r) dense(c, slot(r)) = count(r);
+      });
+  const std::int64_t nelem = static_cast<std::int64_t>(nactive) * nactive;
+  Kokkos::parallel_for(
+      "ermod::ecorr_update::pairs", Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, nelem),
+      KOKKOS_LAMBDA(const std::int64_t idx) {
+        const int a = static_cast<int>(idx / nactive);  // column
+        const int ap = static_cast<int>(idx - static_cast<std::int64_t>(a) * nactive);  // row
+        const int iduv = act(a), iduvp = act(ap);
+        double sum = ecorr(iduvp, iduv);
         for (int e = cfirst(iduv); e < cfirst(iduv + 1); ++e) {
           const int c = cconf(e);
-          // as in Fortran: engnmfc * real(k) * real(q), with the counts
-          // converted through single precision
+          const int q = dense(c, ap);
+          if (q == 0) continue;
           const double wk = weight(c) * static_cast<double>(static_cast<float>(ccount(e)));
-          for (int r = first(c); r < first(c + 1); ++r) {
-            const int iduvp = bin(r);
-            ecorr(iduvp, iduv) =
-                ecorr(iduvp, iduv) + wk * static_cast<double>(static_cast<float>(count(r)));
-          }
+          sum = sum + wk * static_cast<double>(static_cast<float>(q));
         }
+        ecorr(iduvp, iduv) = sum;
       });
   Kokkos::fence("ermod::ecorr_update");
 }
