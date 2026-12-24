@@ -402,9 +402,10 @@ ermod::real_t ermod_recpcal_solute_grid(
 }
 
 // The same for the slots first .. first + nbatch - 1 at once (first
-// counted from 1): one kernel and one transform for all of them, where
+// counted from 1): one copy of the spline data, one transform each way
+// and one kernel for the Green function for all of them, where
 // ermod_recpcal_solute_grid, called slot by slot, starts half a dozen
-// kernels per slot. That matters on a GPU, where starting a kernel
+// kernels and makes two copies per slot. That matters on a GPU, where starting a kernel
 // costs more than the work on a grid of this size.
 //
 //   tagslt_host (nbatch)                   molecule of every slot
@@ -412,9 +413,11 @@ ermod::real_t ermod_recpcal_solute_grid(
 //   grdval_host (3, stmax, nbatch)         and their grid points
 //   self_energy_host (nbatch)              out
 //
-// The self-energy is still summed slot by slot, by the kernel of
-// ermod_recpcal_solute_grid, so that it comes out the same to the last
-// bit: a sum on a GPU depends on how the kernel is cut into threads.
+// Two steps stay slot by slot, with the kernels of
+// ermod_recpcal_solute_grid, so that they come out the same to the
+// last bit: the spreading of the charges and the sum for the
+// self-energy. Both add numbers in an order that depends on how a
+// kernel is divided among the threads of a GPU.
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
                                 const ermod::real_t* splval_host, const int* grdval_host,
@@ -465,25 +468,28 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   const ermod::DeviceView<const int*> tagslt = scratch.tagslt_batch;
   complex_t* const rcp_p = scratch.rcp_batch.data();
 
-  // ---- 1. spread the charges: one thread per site of every slot, as
-  // slot by slot
-  Kokkos::parallel_for(
-      "ermod::recpcal::spread_batch", Kokkos::RangePolicy<ermod::ExecSpace>(0, nbatch * stmax),
-      KOKKOS_LAMBDA(const int idx) {
-        const int b = idx / stmax;
-        const int sid = idx - b * stmax;
-        const int ati0 = mol_begin_index(tagslt(b) - 1) - 1;
-        const real_t chr = charge(ati0 + sid);
-        for (int cg3 = 0; cg3 < splodr; ++cg3)
-          for (int cg2 = 0; cg2 < splodr; ++cg2)
-            for (int cg1 = 0; cg1 < splodr; ++cg1) {
-              const int rc1 = wrap(grdval(0, sid, b) - cg1, ms1);
-              const int rc2 = wrap(grdval(1, sid, b) - cg2, ms2);
-              const int rc3 = wrap(grdval(2, sid, b) - cg3, ms3);
-              const real_t factor = chr * splval(cg1, 0, sid, b) * splval(cg2, 1, sid, b) * splval(cg3, 2, sid, b);
-              Kokkos::atomic_add(&grids(rc1, rc2, rc3, b), factor);
-            }
-      });
+  // ---- 1. spread the charges, one kernel per slot with one thread per
+  // site, exactly as slot by slot. Several sites add to the same grid
+  // point, and in which order they do depends on how the threads are
+  // grouped; one kernel for the sites of all slots would group them
+  // differently and so round differently.
+  for (int b = 0; b < nbatch; ++b) {
+    Kokkos::parallel_for(
+        "ermod::recpcal::spread", Kokkos::RangePolicy<ermod::ExecSpace>(0, stmax),
+        KOKKOS_LAMBDA(const int sid) {
+          const int ati0 = mol_begin_index(tagslt(b) - 1) - 1;
+          const real_t chr = charge(ati0 + sid);
+          for (int cg3 = 0; cg3 < splodr; ++cg3)
+            for (int cg2 = 0; cg2 < splodr; ++cg2)
+              for (int cg1 = 0; cg1 < splodr; ++cg1) {
+                const int rc1 = wrap(grdval(0, sid, b) - cg1, ms1);
+                const int rc2 = wrap(grdval(1, sid, b) - cg2, ms2);
+                const int rc3 = wrap(grdval(2, sid, b) - cg3, ms3);
+                const real_t factor = chr * splval(cg1, 0, sid, b) * splval(cg2, 1, sid, b) * splval(cg3, 2, sid, b);
+                Kokkos::atomic_add(&grids(rc1, rc2, rc3, b), factor);
+              }
+        });
+  }
 
   // ---- 2. to reciprocal space
   void* const plans = ermod_fft_batch_plan(ms1, ms2, ms3, nbatch, grids_p, rcp_p);
