@@ -344,6 +344,13 @@ class Erdst {
   real_t usreal_ = 0;
   bool permutation_ready_ = false;
   bool debug_ = (std::getenv("ERMOD_DEBUG") != nullptr);
+  // the table of the time spent in each phase, at the end of the run:
+  // only with the environment variable ERMOD_TIMING set (to anything
+  // but 0)
+  bool timing_ = [] {
+    const char* env = std::getenv("ERMOD_TIMING");
+    return env != nullptr && !(env[0] == '0' && env[1] == '\0');
+  }();
 
   Stopwatch watch_;
   void report_times();
@@ -1173,7 +1180,10 @@ void Erdst::report_times() {
   for (int i = 0; i <= Stopwatch::nphase; ++i) most[i] = mean[i];
   par::reduce(mean, Stopwatch::nphase + 1, par::Op::sum, 0);
   par::reduce(most, Stopwatch::nphase + 1, par::Op::max, 0);
-  if (myrank_ != 0) return;
+  // Process 0 decides whether the table is printed: the environment
+  // variable need not reach the other processes, which have taken
+  // part in the two sums in any case.
+  if (myrank_ != 0 || !timing_) return;
 
   std::printf("\n Time in seconds (wall clock)");
   if (nprocs_ > 1) std::printf(": mean over the %d processes, and the largest", nprocs_);

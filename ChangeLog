@@ -9,8 +9,8 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     process per core). No Fortran compiler is needed.
     * The 3D FFT is done through Kokkos-FFT (cuFFT on NVIDIA GPUs, FFTW
     on CPUs).
-    * erdst prints, at its end, the wall-clock time spent in each phase
-    of the calculation.
+    * Environment variable ERMOD_TIMING: erdst prints, at its end, the
+    wall-clock time spent in each phase of the calculation.
     * The correlation matrix (corref, corsln) takes the solute
     configurations of a frame in one step on the device instead of one
     step per configuration. The values are the same.
