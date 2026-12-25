@@ -284,7 +284,7 @@ struct SoluteScratch {
   ermod::DeviceView<int***> grdval_batch;      // (3, stmax, slots)
   ermod::DeviceView<int*> tagslt_batch;        // molecule of every slot
   ermod::DeviceView<complex_t****> rcp_batch;  // (ms1/2 + 1, ms2, ms3, slots)
-  ermod::DeviceView<real_t*> self_batch;       // self-energy of every slot
+  ermod::DeviceView<real_t**> self_planes;     // (ms3, slots) self-energy, plane by plane
 };
 SoluteScratch& solute_scratch() {
   static SoluteScratch s;
@@ -479,9 +479,8 @@ ermod::real_t ermod_recpcal_solute_grid(
 //   self_energy_host (nbatch)              out
 //
 // Where several numbers are added -- the charges on a grid point, the
-// terms of the self-energy -- the order is that of a single thread
-// going through the sites, or through the grid, one after the other,
-// so that the result does not depend on how the threads run.
+// terms of the self-energy -- the order is fixed, so that the result
+// does not depend on how the threads run.
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
                                 const ermod::real_t* splval_host, const int* grdval_host,
@@ -552,40 +551,54 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   void* const plans = ermod_fft_batch_plan(ms1, ms2, ms3, nbatch, grids_p, rcp_p);
   ermod_fft_batch_r2c(plans, grids_p, rcp_p);
 
-  // ---- 3. self-energy: one thread per slot, which goes through the
-  // grid of the slot in the order of the memory. A sum taken by many
-  // threads would depend on how the kernel is divided among them; this
-  // one is the sum of the single thread of the CPU version, term by
-  // term.
+  // ---- 3. self-energy. A sum taken by a kernel as a whole depends on
+  // how the device divides it among its threads, and one thread per
+  // slot going through the whole grid is slow on a GPU. So: one thread
+  // per plane (third index) of every slot sums its plane in the order
+  // of the memory, and the sums of the planes are added in order on
+  // the host. The order is fixed, whatever the threads do.
   const bool ms1_even = (ms1 % 2 == 0);
   const ResidentView<const real_t*> engfac_flat(engfac_p, nhalf);
-  if (static_cast<int>(scratch.self_batch.extent(0)) < nbatch) {
-    scratch.self_batch = ermod::DeviceView<real_t*>();
-    scratch.self_batch = ermod::DeviceView<real_t*>(
-        Kokkos::view_alloc(std::string("ermod::recpcal::self_batch"), Kokkos::WithoutInitializing), nbatch);
+  if (static_cast<int>(scratch.self_planes.extent(0)) != ms3 ||
+      static_cast<int>(scratch.self_planes.extent(1)) < nbatch) {
+    scratch.self_planes = ermod::DeviceView<real_t**>();
+    scratch.self_planes = ermod::DeviceView<real_t**>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::self_planes"), Kokkos::WithoutInitializing), ms3, nbatch);
   }
-  const ermod::DeviceView<real_t*> self_batch = scratch.self_batch;
-  const int nrow = ms2 * ms3;
+  const ermod::DeviceView<real_t**> self_planes = scratch.self_planes;
+  const int nplane = cc * ms2;  // elements of a plane
   {
     const ResidentView<const complex_t*> rcp_read(rcp_p, static_cast<std::int64_t>(nhalf) * nbatch);
     Kokkos::parallel_for(
-        "ermod::recpcal::self_energy_batch", Kokkos::RangePolicy<ermod::ExecSpace>(0, nbatch),
-        KOKKOS_LAMBDA(const int b) {
-          const std::int64_t base = static_cast<std::int64_t>(nhalf) * b;
+        "ermod::recpcal::self_energy_planes",
+        Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, static_cast<std::int64_t>(nbatch) * ms3),
+        KOKKOS_LAMBDA(const std::int64_t idx) {
+          const int b = static_cast<int>(idx / ms3);
+          const int plane = static_cast<int>(idx - static_cast<std::int64_t>(b) * ms3);
+          const int first = plane * nplane;
+          const std::int64_t base = static_cast<std::int64_t>(nhalf) * b + first;
           real_t sum = 0;
-          for (int row = 0; row < nrow; ++row) {
+          for (int row = 0; row < ms2; ++row) {
             const int at = row * cc;
             for (int i = 0; i < cc; ++i) {
               const complex_t z = rcp_read(base + at + i);
-              const real_t e = engfac_flat(at + i) * (z.real() * z.real() + z.imag() * z.imag());
+              const real_t e = engfac_flat(first + at + i) * (z.real() * z.real() + z.imag() * z.imag());
               sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
             }
           }
-          self_batch(b) = sum;
+          self_planes(plane, b) = sum;
         });
   }
-  Kokkos::deep_copy(ermod::FortranView<real_t*>(self_energy_host, nbatch),
-                    Kokkos::subview(self_batch, std::pair<int, int>(0, nbatch)));
+  {
+    std::vector<real_t> planes(static_cast<std::size_t>(ms3) * nbatch);
+    Kokkos::deep_copy(ermod::FortranView<real_t**>(planes.data(), ms3, nbatch),
+                      Kokkos::subview(self_planes, Kokkos::ALL, std::pair<int, int>(0, nbatch)));
+    for (int b = 0; b < nbatch; ++b) {
+      real_t sum = 0;
+      for (int plane = 0; plane < ms3; ++plane) sum += planes[static_cast<std::size_t>(ms3) * b + plane];
+      self_energy_host[b] = sum;
+    }
+  }
 
   // ---- 4. Green's function
   const std::int64_t nall = static_cast<std::int64_t>(nhalf) * nbatch;

@@ -39,8 +39,8 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     happened to run, and with a solute of more than a few dozen sites
     the last digits of the results differed from run to run.
     * On a GPU the self-energy of the solute in reciprocal space is
-    summed in the order of the CPU version, for all configurations of
-    a block by one kernel.
+    summed plane by plane of the grid, in a fixed order, for all
+    configurations of a block by one kernel.
     * cmake and erdst warn when the program is built without
     optimization.
     * Environment variable ERMOD_DEBUG: prints the terms of the
