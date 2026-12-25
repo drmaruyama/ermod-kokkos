@@ -57,6 +57,7 @@
 #endif
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -922,6 +923,497 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
 }
 #endif
 
+// ---------------------------------------------------------------------
+// Trial: the pairs within reach put into lists first, for a device
+// with many threads. Chosen with the environment variable
+// ERMOD_REALCAL_LIST (see list_way); without it nothing here is used.
+//
+// The kernel at the end of this file gives a thread to every pair of a
+// solute configuration and a solvent molecule. Most threads end at the
+// test of the spheres, and a thread that goes on shares its group of
+// 32 (a warp of a GPU) with threads that have ended, or that pass over
+// the site it is working on: the group takes as long as its busiest
+// thread while most of it idles. Here the work is put into lists
+// first, so that threads next to each other have the same to do:
+//
+//   pairs of molecules   those that pass the test of the spheres. They
+//                        are found either by testing every pair, one
+//                        thread each, or through cells: the solvent
+//                        molecules are sorted into the cells of a grid
+//                        by the centres of their spheres, and one
+//                        thread per solute configuration and cell
+//                        tests the cell as a whole before it tests the
+//                        molecules in it;
+//   sites (optional)     for every listed pair, the sites of the
+//                        solute that pass the test against the sphere
+//                        of the solvent molecule.
+//
+// Without the list of sites, one thread per listed pair does what the
+// kernel does for that pair. With it, one thread per listed site works
+// out the sum over the sites of the solvent molecule, and one thread
+// per listed pair then adds these sums in the order of the sites.
+//
+// The energies are those of the kernel bit for bit: the same terms,
+// added in the same order, each element written by a single thread.
+// The places in the lists are handed out by counters that the threads
+// advance; in which order they do so decides where an entry lies, not
+// what is added to what. One difference: through cells, a pair out of
+// reach is not visited at all, where the kernel adds zero to its
+// element. That shows only where the element holds a negative zero,
+// which the program never has (its sums start from a positive one).
+
+// 0: the kernel over all pairs (default)
+// 1: pairs of molecules listed, every pair tested
+// 2: pairs of molecules listed through cells
+// 3: as 1, and the sites listed
+// 4: as 2, and the sites listed
+int& list_way() {
+  static int way = [] {
+    const char* env = std::getenv("ERMOD_REALCAL_LIST");
+    if (env == nullptr || env[0] == '\0') return 0;
+    const int v = std::atoi(env);
+    return (v >= 1 && v <= 4) ? v : 0;
+  }();
+  return way;
+}
+// solvent molecules per cell aimed at
+int& list_per_cell() {
+  static int n = 16;
+  return n;
+}
+bool list_report() {
+  static const bool on = [] {
+    const char* env = std::getenv("ERMOD_REALCAL_LIST");
+    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+  }();
+  return on;
+}
+
+struct Lists {
+  ermod::DeviceView<int*> counter;                               // 0: listed pairs, 1: listed sites
+  ermod::DeviceView<int*> pair;                                  // listed pairs: configuration * slvmax + molecule
+  ermod::DeviceView<int*> cell_of, cell_count, cell_first, cell_fill, member;
+  ermod::DeviceView<int*> site_first, site_count;                // of each listed pair
+  ermod::DeviceView<int*> entry;                                 // listed sites: pair in the list * ismax + site
+  ermod::DeviceView<real_t*> value;                              // their sums
+  template <class V>
+  static void grow(V& v, const char* name, const std::size_t n) {
+    if (v.extent(0) >= n) return;
+    v = V();
+    v = V(Kokkos::view_alloc(std::string(name), Kokkos::WithoutInitializing), n + n / 2);
+  }
+};
+Lists& lists() {
+  static Lists l;
+  return l;
+}
+
+// What the lists came to, summed over the calls; printed at the end of
+// a run made with the environment variable.
+struct ListStats {
+  long calls = 0, by_cells = 0, with_sites = 0;
+  double pairs = 0, listed = 0, entries = 0, cells = 0;
+  double t_list = 0, t_count = 0, t_fill = 0, t_energy = 0, t_sum = 0;
+  std::int64_t last_listed = 0;
+};
+ListStats& list_stats() {
+  static ListStats s;
+  return s;
+}
+
+// Which of the n equal parts of [0, len) holds x or its periodic
+// image; -1 if that cannot be told reliably.
+KOKKOS_INLINE_FUNCTION int cell_along(const real_t x, const real_t len, const int n) {
+  real_t t = x / len;
+  if (!(Kokkos::fabs(t) < real_t(100))) return -1;  // also if not a number
+  t = t - Kokkos::floor(t);
+  int q = static_cast<int>(t * static_cast<real_t>(n));
+  if (q > n - 1) q = n - 1;
+  if (q < 0) q = 0;
+  return q;
+}
+
+bool real_space_energy_listed(const int way, const ermod::PairParams& p, const PairLayout& layout,
+                              const SystemSize& size, const int slvmax, const int ismax,
+                              const int* mol_begin_index_p, const int* numsite_p, const int* ljtype_p,
+                              const real_t* charge_p, const real_t* sitepos_p, const real_t* ljene_mat_p,
+                              const real_t* ljlensq_mat_p, real_t* uvengy_p,
+                              const ermod::DeviceView<real_t**>& solute_sphere,
+                              const ermod::DeviceView<real_t**>& solvent_sphere, const real_t reach) {
+  using Range = Kokkos::RangePolicy<ermod::ExecSpace>;
+  const int cnt_begin = layout.cnt_begin;
+  const int ncnt = layout.cnt_end - layout.cnt_begin;
+  if (ismax <= 0) return false;  // nothing to list
+
+  const bool use_sltlist = (layout.sltlist != nullptr);
+  const bool use_tagpt = (layout.tagpt != nullptr);
+  const bool shifted_solute = layout.shifted_solute;
+  const int tagslt_fixed = layout.tagslt;
+
+  const ResidentView<const int*> sltlist(layout.sltlist, use_sltlist ? layout.cnt_end : 0);
+  const ResidentView<const int*> tagpt(layout.tagpt, use_tagpt ? slvmax : 0);
+  const ResidentView<const int*> mol_begin_index(mol_begin_index_p, size.nummol + 1);
+  const ResidentView<const int*> numsite(numsite_p, size.nummol);
+  const ResidentView<const int*> ljtype(ljtype_p, size.numatm);
+  const ResidentView<const real_t*> charge(charge_p, size.numatm);
+  const ResidentView<const real_t**> sitepos(sitepos_p, 3, size.numatm_ext);
+  const ResidentView<const real_t**> ljene_mat(ljene_mat_p, size.ljtype_max, size.ljtype_max);
+  const ResidentView<const real_t**> ljlensq_mat(ljlensq_mat_p, size.ljtype_max, size.ljtype_max);
+  const ResidentView<real_t**> uvengy(uvengy_p, slvmax, layout.cnt_end);
+
+  Lists& L = lists();
+  ListStats& stats = list_stats();
+  Kokkos::Timer timer;
+
+  if (L.counter.extent(0) == 0) L.counter = ermod::DeviceView<int*>("ermod::realcal::list_counters", 2);
+  Kokkos::deep_copy(L.counter, 0);
+  Lists::grow(L.pair, "ermod::realcal::listed_pairs", static_cast<std::size_t>(ncnt) * slvmax);
+  const ermod::DeviceView<int*> counter = L.counter, pair = L.pair;
+
+  // ---- the list of the pairs of molecules
+  bool by_cells = (way == 2 || way == 4) && p.periodic != 0 && p.is_cuboid != 0;
+  int nc1 = 1, nc2 = 1, nc3 = 1;
+  const real_t len1 = p.half_cell[0] + p.half_cell[0], len2 = p.half_cell[1] + p.half_cell[1],
+               len3 = p.half_cell[2] + p.half_cell[2];
+  if (by_cells) {
+    const double len[3] = {static_cast<double>(len1), static_cast<double>(len2), static_cast<double>(len3)};
+    const double volume = len[0] * len[1] * len[2];
+    if (!(volume > 0) || !std::isfinite(volume)) {
+      by_cells = false;
+    } else {
+      const double width = std::cbrt(volume * list_per_cell() / static_cast<double>(slvmax));
+      int nc[3];
+      for (int d = 0; d < 3; ++d) {
+        const double want = len[d] / width;
+        nc[d] = (want < 1.0) ? 1 : (want > 64.0 ? 64 : static_cast<int>(want));
+      }
+      nc1 = nc[0];
+      nc2 = nc[1];
+      nc3 = nc[2];
+      if (static_cast<std::int64_t>(ncnt) * (static_cast<std::int64_t>(nc1) * nc2 * nc3 + 1) >
+          std::numeric_limits<int>::max())
+        by_cells = false;
+    }
+  }
+
+  if (by_cells) {
+    // the last bin is for the molecules that could not be given a
+    // cell: every solute configuration tests them
+    const int ncells = nc1 * nc2 * nc3, bins = ncells + 1;
+    Lists::grow(L.cell_of, "ermod::realcal::cell_of", slvmax);
+    Lists::grow(L.member, "ermod::realcal::cell_members", slvmax);
+    Lists::grow(L.cell_count, "ermod::realcal::cell_count", bins + 1);
+    Lists::grow(L.cell_first, "ermod::realcal::cell_first", bins + 1);
+    Lists::grow(L.cell_fill, "ermod::realcal::cell_fill", bins + 1);
+    const ermod::DeviceView<int*> cell_of = L.cell_of, member = L.member, cell_count = L.cell_count,
+                                  cell_first = L.cell_first, cell_fill = L.cell_fill;
+    Kokkos::deep_copy(cell_count, 0);
+    Kokkos::deep_copy(cell_fill, 0);
+
+    // the largest radius among the molecules that have a cell
+    real_t rmax = 0;
+    Kokkos::parallel_reduce(
+        "ermod::realcal::cell_of", Range(0, slvmax),
+        KOKKOS_LAMBDA(const int k, real_t& largest) {
+          const real_t r = solvent_sphere(3, k);
+          int bin = ncells;
+          if (Kokkos::isfinite(r)) {
+            const int q1 = cell_along(solvent_sphere(0, k), len1, nc1);
+            const int q2 = cell_along(solvent_sphere(1, k), len2, nc2);
+            const int q3 = cell_along(solvent_sphere(2, k), len3, nc3);
+            if (q1 >= 0 && q2 >= 0 && q3 >= 0) {
+              bin = q1 + nc1 * (q2 + nc2 * q3);
+              if (r > largest) largest = r;
+            }
+          }
+          cell_of(k) = bin;
+          Kokkos::atomic_fetch_add(&cell_count(bin), 1);
+        },
+        Kokkos::Max<real_t>(rmax));
+    if (!(rmax >= 0)) rmax = 0;  // no molecule has a cell
+    Kokkos::parallel_scan(
+        "ermod::realcal::cell_first", Range(0, bins + 1),
+        KOKKOS_LAMBDA(const int b, int& sum, const bool final) {
+          if (final) cell_first(b) = sum;
+          sum += cell_count(b);
+        });
+    Kokkos::parallel_for(
+        "ermod::realcal::cell_members", Range(0, slvmax),
+        KOKKOS_LAMBDA(const int k) {
+          const int bin = cell_of(k);
+          member(cell_first(bin) + Kokkos::atomic_fetch_add(&cell_fill(bin), 1)) = k;
+        });
+
+    // half the width of a cell, with room for the rounding of
+    // cell_along; and what is beyond the reach of a solute sphere
+    const real_t w1 = len1 / static_cast<real_t>(nc1), w2 = len2 / static_cast<real_t>(nc2),
+                 w3 = len3 / static_cast<real_t>(nc3);
+    const real_t roomy = real_t(0.5) * real_t(1.002);
+    const real_t beyond = rmax + reach;
+    Kokkos::parallel_for(
+        "ermod::realcal::list_pairs_by_cells", Range(0, ncnt * bins),
+        KOKKOS_LAMBDA(const int t) {
+          const int c = t / bins;
+          const int bin = t - c * bins;
+          if (bin < ncells) {
+            const int q3 = bin / (nc1 * nc2);
+            const int rest = bin - q3 * (nc1 * nc2);
+            const int q2 = rest / nc1;
+            const int q1 = rest - q2 * nc1;
+            // shortest distance, over the periodic images, from the
+            // centre of the solute sphere to the cell
+            real_t d2 = 0;
+            for (int d = 0; d < 3; ++d) {
+              const real_t len = (d == 0) ? len1 : (d == 1 ? len2 : len3);
+              const real_t w = (d == 0) ? w1 : (d == 1 ? w2 : w3);
+              const int q = (d == 0) ? q1 : (d == 1 ? q2 : q3);
+              real_t u = solute_sphere(d, c) - (static_cast<real_t>(q) + real_t(0.5)) * w;
+              u = u - len * Kokkos::round(u / len);
+              const real_t gap = Kokkos::fabs(u) - roomy * w;
+              if (!(gap <= 0)) d2 += gap * gap;  // not a number: the cell is kept
+            }
+            const real_t limit = (solute_sphere(3, c) + beyond) * real_t(1.002);
+            if (d2 > limit * limit) return;
+          }
+          const int cnt = cnt_begin + c;
+          const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+          for (int m = cell_first(bin); m < cell_first(bin + 1); ++m) {
+            const int k = member(m);
+            const int i = use_tagpt ? tagpt(k) : k + 1;
+            if (use_tagpt && i == tagslt) continue;
+            if (numsite(i - 1) > 0 && !out_of_reach(p, solute_sphere, c, solvent_sphere, k, reach))
+              pair(Kokkos::atomic_fetch_add(&counter(0), 1)) = c * slvmax + k;
+          }
+        });
+    stats.cells += static_cast<double>(ncells);
+    ++stats.by_cells;
+  } else {
+    Kokkos::parallel_for(
+        "ermod::realcal::list_pairs", Range(0, ncnt * slvmax),
+        KOKKOS_LAMBDA(const int idx) {
+          const int c = idx / slvmax;
+          const int k = idx - c * slvmax;
+          const int cnt = cnt_begin + c;
+          const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+          const int i = use_tagpt ? tagpt(k) : k + 1;
+          if (use_tagpt && i == tagslt) return;
+          if (numsite(i - 1) > 0 && !out_of_reach(p, solute_sphere, c, solvent_sphere, k, reach))
+            pair(Kokkos::atomic_fetch_add(&counter(0), 1)) = idx;
+          else
+            uvengy(k, cnt) = uvengy(k, cnt) + real_t(0);  // as the kernel does
+        });
+  }
+  int npairs = 0;
+  Kokkos::deep_copy(npairs, Kokkos::subview(counter, 0));
+  stats.t_list += timer.seconds();
+  timer.reset();
+  ++stats.calls;
+  stats.pairs += static_cast<double>(ncnt) * slvmax;
+  stats.listed += npairs;
+  stats.last_listed = npairs;
+  if (npairs <= 0) return true;
+
+  // ---- the list of the sites, if asked for and if it is not too long
+  // (8 bytes per listed site)
+  const std::int64_t entry_limit = 96 * 1000 * 1000;
+  bool with_sites = (way == 3 || way == 4) &&
+                    static_cast<std::int64_t>(npairs) * ismax <= std::numeric_limits<int>::max();
+  int nentry = 0;
+  if (with_sites) {
+    Lists::grow(L.site_first, "ermod::realcal::site_first", npairs);
+    Lists::grow(L.site_count, "ermod::realcal::site_count", npairs);
+    const ermod::DeviceView<int*> site_first = L.site_first, site_count = L.site_count;
+    Kokkos::parallel_for(
+        "ermod::realcal::count_sites", Range(0, npairs),
+        KOKKOS_LAMBDA(const int e) {
+          const int idx = pair(e);
+          const int c = idx / slvmax;
+          const int k = idx - c * slvmax;
+          const int cnt = cnt_begin + c;
+          const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+          const int ati0 = mol_begin_index(tagslt - 1) - 1;
+          const int pos0 = shifted_solute ? ati0 + cnt * ismax : ati0;
+          const real_t ck1 = solvent_sphere(0, k), ck2 = solvent_sphere(1, k), ck3 = solvent_sphere(2, k);
+          const real_t limit = (solvent_sphere(3, k) + reach) * real_t(1.001);
+          const real_t site_limit2 = limit * limit;
+          int n = 0;
+          for (int is = 0; is < ismax; ++is)
+            if (!(shortest_image_bound2_quick(p, sitepos(0, pos0 + is) - ck1, sitepos(1, pos0 + is) - ck2,
+                                              sitepos(2, pos0 + is) - ck3) > site_limit2))
+              ++n;
+          site_count(e) = n;
+          site_first(e) = Kokkos::atomic_fetch_add(&counter(1), n);
+        });
+    Kokkos::deep_copy(nentry, Kokkos::subview(counter, 1));
+    stats.t_count += timer.seconds();
+    timer.reset();
+    if (nentry > entry_limit) with_sites = false;
+  }
+
+  if (with_sites) {
+    Lists::grow(L.entry, "ermod::realcal::listed_sites", nentry);
+    Lists::grow(L.value, "ermod::realcal::site_sums", nentry);
+    const ermod::DeviceView<int*> site_first = L.site_first, site_count = L.site_count, entry = L.entry;
+    const ermod::DeviceView<real_t*> value = L.value;
+    Kokkos::parallel_for(
+        "ermod::realcal::list_sites", Range(0, npairs),
+        KOKKOS_LAMBDA(const int e) {
+          const int idx = pair(e);
+          const int c = idx / slvmax;
+          const int k = idx - c * slvmax;
+          const int cnt = cnt_begin + c;
+          const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+          const int ati0 = mol_begin_index(tagslt - 1) - 1;
+          const int pos0 = shifted_solute ? ati0 + cnt * ismax : ati0;
+          const real_t ck1 = solvent_sphere(0, k), ck2 = solvent_sphere(1, k), ck3 = solvent_sphere(2, k);
+          const real_t limit = (solvent_sphere(3, k) + reach) * real_t(1.001);
+          const real_t site_limit2 = limit * limit;
+          int at = site_first(e);
+          for (int is = 0; is < ismax; ++is)
+            if (!(shortest_image_bound2_quick(p, sitepos(0, pos0 + is) - ck1, sitepos(1, pos0 + is) - ck2,
+                                              sitepos(2, pos0 + is) - ck3) > site_limit2))
+              entry(at++) = e * ismax + is;
+        });
+    Kokkos::fence("ermod::realcal::list_sites");
+    stats.t_fill += timer.seconds();
+    timer.reset();
+
+    // one thread per listed site: the sum over the sites of the
+    // solvent molecule, as in the kernel
+    Kokkos::parallel_for(
+        "ermod::realcal::listed_sites", Range(0, nentry),
+        KOKKOS_LAMBDA(const int t) {
+          const int code = entry(t);
+          const int e = code / ismax;
+          const int is = code - e * ismax;
+          const int idx = pair(e);
+          const int c = idx / slvmax;
+          const int k = idx - c * slvmax;
+          const int cnt = cnt_begin + c;
+          const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+          const int i = use_tagpt ? tagpt(k) : k + 1;
+          const int ati0 = mol_begin_index(tagslt - 1) - 1;
+          const int pos0 = shifted_solute ? ati0 + cnt * ismax : ati0;
+          const int atj0 = mol_begin_index(i - 1) - 1;
+          const int jsmax = numsite(i - 1);
+
+          const int ati = ati0 + is;
+          const real_t xi = sitepos(0, pos0 + is);
+          const real_t yi = sitepos(1, pos0 + is);
+          const real_t zi = sitepos(2, pos0 + is);
+          const int ti = ljtype(ati) - 1;
+          const real_t qi = charge(ati);
+
+          real_t pairep = 0;
+          for (int js = 0; js < jsmax; ++js) {
+            const int atj = atj0 + js;
+            const int tj = ljtype(atj) - 1;
+            const ermod::PairEnergy en = ermod::pair_energy(
+                p, xi - sitepos(0, atj), yi - sitepos(1, atj),
+                zi - sitepos(2, atj), ljene_mat(ti, tj), ljlensq_mat(ti, tj),
+                qi * charge(atj));
+            pairep = pairep + en.lj + en.cl;
+          }
+          value(t) = pairep;
+        });
+    Kokkos::fence("ermod::realcal::listed_sites");
+    stats.t_energy += timer.seconds();
+    timer.reset();
+
+    // one thread per listed pair: the sums in the order of the sites.
+    // (The kernel adds zero for a site it passes over; that changes
+    // nothing once zero has been added here.)
+    Kokkos::parallel_for(
+        "ermod::realcal::sum_listed_sites", Range(0, npairs),
+        KOKKOS_LAMBDA(const int e) {
+          const int idx = pair(e);
+          const int c = idx / slvmax;
+          const int k = idx - c * slvmax;
+          const int cnt = cnt_begin + c;
+          real_t uv = uvengy(k, cnt) + real_t(0);
+          const int first = site_first(e), last = first + site_count(e);
+          for (int t = first; t < last; ++t) uv = uv + value(t);
+          uvengy(k, cnt) = uv;
+        });
+    Kokkos::fence("ermod::realcal::sum_listed_sites");
+    stats.t_sum += timer.seconds();
+    stats.entries += nentry;
+    ++stats.with_sites;
+    return true;
+  }
+
+  // ---- one thread per listed pair, which does what the kernel does
+  // for the pair
+  Kokkos::parallel_for(
+      "ermod::realcal::listed_pairs", Range(0, npairs),
+      KOKKOS_LAMBDA(const int e) {
+        const int idx = pair(e);
+        const int c = idx / slvmax;
+        const int k = idx - c * slvmax;
+        const int cnt = cnt_begin + c;
+        const int tagslt = use_sltlist ? sltlist(cnt) : tagslt_fixed;
+        const int i = use_tagpt ? tagpt(k) : k + 1;
+        const int ati0 = mol_begin_index(tagslt - 1) - 1;
+        const int pos0 = shifted_solute ? ati0 + cnt * ismax : ati0;
+        const int atj0 = mol_begin_index(i - 1) - 1;
+        const int jsmax = numsite(i - 1);
+
+        const real_t ck1 = solvent_sphere(0, k), ck2 = solvent_sphere(1, k), ck3 = solvent_sphere(2, k);
+        const real_t limit = (solvent_sphere(3, k) + reach) * real_t(1.001);
+        const real_t site_limit2 = limit * limit;
+
+        real_t uv = uvengy(k, cnt);
+        for (int is = 0; is < ismax; ++is) {
+          const int ati = ati0 + is;
+          const real_t xi = sitepos(0, pos0 + is);
+          const real_t yi = sitepos(1, pos0 + is);
+          const real_t zi = sitepos(2, pos0 + is);
+          if (shortest_image_bound2_quick(p, xi - ck1, yi - ck2, zi - ck3) > site_limit2) {
+            uv = uv + real_t(0);
+            continue;
+          }
+          const int ti = ljtype(ati) - 1;
+          const real_t qi = charge(ati);
+
+          real_t pairep = 0;
+          for (int js = 0; js < jsmax; ++js) {
+            const int atj = atj0 + js;
+            const int tj = ljtype(atj) - 1;
+            const ermod::PairEnergy en = ermod::pair_energy(
+                p, xi - sitepos(0, atj), yi - sitepos(1, atj),
+                zi - sitepos(2, atj), ljene_mat(ti, tj), ljlensq_mat(ti, tj),
+                qi * charge(atj));
+            pairep = pairep + en.lj + en.cl;
+          }
+          uv = uv + pairep;
+        }
+        uvengy(k, cnt) = uv;
+      });
+  Kokkos::fence("ermod::realcal::listed_pairs");
+  stats.t_energy += timer.seconds();
+  return true;
+}
+
+void list_report_print() {
+  ListStats& s = list_stats();
+  if (list_report() && s.calls > 0) {
+    std::fprintf(stderr,
+                 "\nReal space with ERMOD_REALCAL_LIST=%d: %ld calls (%ld through cells, %.0f cells on average; %ld "
+                 "with the sites listed)\n"
+                 "   pairs of molecules          %.4g, listed %.4g (%.1f %%)\n",
+                 list_way(), s.calls, s.by_cells, s.by_cells > 0 ? s.cells / s.by_cells : 0.0, s.with_sites, s.pairs,
+                 s.listed, s.pairs > 0 ? 100.0 * s.listed / s.pairs : 0.0);
+    if (s.with_sites > 0)
+      std::fprintf(stderr, "   sites listed                %.4g (%.1f per listed pair)\n", s.entries,
+                   s.listed > 0 ? s.entries / s.listed : 0.0);
+    std::fprintf(stderr,
+                 "   time in seconds: list of pairs %.3f, sites counted %.3f, sites listed %.3f, energies %.3f, "
+                 "sums %.3f\n",
+                 s.t_list, s.t_count, s.t_fill, s.t_energy, s.t_sum);
+  }
+  s = ListStats();
+}
+
 void real_space_energy(const char* label, const ermod::PairParams& params,
                        const PairLayout& layout, const SystemSize& size,
                        const int slvmax, const int ismax,
@@ -990,10 +1482,16 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
         });
   }
 
-  // ---- a single thread on the host: the pairs of sites in batches
+  // ---- trial: the pairs within reach listed first
   bool done = false;
+  if (pretest && list_way() != 0)
+    done = real_space_energy_listed(list_way(), p, layout, size, slvmax, ismax, mol_begin_index_p, numsite_p,
+                                    ljtype_p, charge_p, sitepos_p, ljene_mat_p, ljlensq_mat_p, uvengy_p,
+                                    solute_sphere, solvent_sphere, reach);
+
+  // ---- a single thread on the host: the pairs of sites in batches
 #if defined(KOKKOS_ENABLE_SERIAL)
-  if (pretest && std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && !ermod::many_thread_paths())
+  if (!done && pretest && std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && !ermod::many_thread_paths())
     done = real_space_energy_one_thread(p, layout, size, slvmax, ismax, mol_begin_index_p, numsite_p, ljtype_p,
                                         charge_p, sitepos_p, ljene_mat_p, ljlensq_mat_p, sph.solute.data(),
                                         sph.solvent.data(), reach, uvengy_p);
@@ -1094,7 +1592,11 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
 }  // namespace
 
 namespace ermod {
-void realcal_release() { spheres() = Spheres(); }
+void realcal_release() {
+  spheres() = Spheres();
+  lists() = Lists();
+  list_report_print();
+}
 }  // namespace ermod
 
 extern "C" {
@@ -1126,6 +1628,15 @@ void ermod_realcal_set_pick(int method) {
 #endif
 }
 std::int64_t ermod_realcal_skipped() { return pretest_skipped(); }
+
+// For the tests: the trial with lists (see list_way), and the number
+// of solvent molecules per cell it aims at (0: as it is); the number
+// of pairs of molecules the last call listed.
+void ermod_realcal_set_list(int way, int per_cell) {
+  list_way() = (way >= 1 && way <= 4) ? way : 0;
+  if (per_cell > 0) list_per_cell() = per_cell;
+}
+std::int64_t ermod_realcal_listed() { return list_stats().last_listed; }
 
 }  // extern "C"
 

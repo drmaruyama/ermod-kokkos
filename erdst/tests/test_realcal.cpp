@@ -40,6 +40,8 @@ extern "C" {
 void ermod_realcal_set_pretest(int mode);
 void ermod_realcal_set_erf(int choice);
 void ermod_realcal_set_pick(int method);
+void ermod_realcal_set_list(int way, int per_cell);
+std::int64_t ermod_realcal_listed();
 std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext,
@@ -522,6 +524,64 @@ int main(int argc, char** argv) {
             if (std::memcmp(&got[0][q], &start[q], sizeof(R)) != 0) ++interacting;
           }
           const std::int64_t pairs = static_cast<std::int64_t>(slvmax) * ncolumn;
+
+          // The trial with lists (ERMOD_REALCAL_LIST): pairs of
+          // molecules listed by testing all of them (1) or through
+          // cells (2), and the sites listed too (3, 4); the cells with
+          // 16 and with 2 molecules each. Same bits as with every pair
+          // looked at; through cells a pair out of reach is not
+          // visited, so that a negative zero stays one there: zero is
+          // added to both sides before they are compared. Every way
+          // must list the pairs the kernel does not leave out.
+          {
+            const std::int64_t expect = pairs - skipped - (refs ? 0 : ncolumn);  // less the solute itself
+            int list_differ = 0, list_wrong = 0;
+            for (int way = 1; way <= 4; ++way)
+              for (int per_cell = 16; per_cell >= 2; per_cell -= 14) {
+                if (way % 2 == 1 && per_cell != 16) continue;
+                auto d_uv = to_device("uvengy", start);
+                ermod_realcal_set_list(way, per_cell);
+                switch (kernel) {
+                  case SOLN:
+                    ermod_realcal_soln(&p, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                       d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
+                                       d_ljtype.data(), d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(),
+                                       d_uv.data());
+                    break;
+                  case REFS:
+                    ermod_realcal_refs(&p, tagslt, nins, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                       d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(),
+                                       d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+                    break;
+                  default:
+                    ermod_realcal_bare(&p, tagslt, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                       d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(),
+                                       d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+                    break;
+                }
+                ermod_realcal_set_list(0, 16);
+                if (ermod_realcal_listed() != expect) ++list_wrong;
+                std::vector<R> listed(start.size());
+                Kokkos::deep_copy(ermod::FortranView<R*>(listed.data(), listed.size()), d_uv);
+                const bool through_cells = (way % 2 == 0);
+                for (std::size_t q = 0; q < start.size(); ++q) {
+                  R mine = listed[q], theirs = got[0][q];
+                  if (through_cells) {
+                    volatile R zero = 0;
+                    mine = mine + zero;
+                    theirs = theirs + zero;
+                  }
+                  if (std::memcmp(&mine, &theirs, sizeof(R)) != 0) ++list_differ;
+                }
+              }
+            const bool list_ok = (list_differ == 0) && (list_wrong == 0);
+            if (!list_ok) ++nfail;
+            if (!list_ok || trial == 0)
+              std::printf("listed    %-5s cell=%d  pairs listed %5lld  lists that differ from it %d  elements that "
+                          "differ %d  %s\n",
+                          kernel_name[kernel], geom, static_cast<long long>(expect), list_wrong, list_differ,
+                          list_ok ? "ok" : "FAIL");
+          }
           // in a periodic cell this large most molecules are out of reach
           const bool ok = (differ == 0) && (interacting > 0) && (skipped > 0) && (skipped < pairs) &&
                           (geom == 0 || 2 * skipped > pairs);
