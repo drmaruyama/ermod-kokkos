@@ -1834,6 +1834,43 @@ int main() {
       S st = ermod::update_histogram(p, t, m, w_sys, w_slt, volume, e0, uvengy, slvmax, tagpt, tagslt, insdst.data(),
                                      flceng.data(), unused.data(), minuv.data(), maxuv.data(), edens.data(), eself.data(),
                                      totals, engnmfc, where_pti, where_engval, top_pti, top_engval);
+      // The same configuration with its molecules counted beforehand
+      // (as the device does it): everything the same to the last bit.
+      {
+        std::vector<int> insdst2(m.ermax, -1), counts(m.ermax, 0);
+        std::vector<R> flceng2(m.numslv, R(-9)), minuv2(m.numslv + 1, std::numeric_limits<R>::max()),
+            maxuv2(m.numslv + 1, -std::numeric_limits<R>::max());
+        std::vector<double> edens2(m.ermax, 0.0), eself2(m.esmax, 0.0);
+        ermod::Totals totals2{0, 0, 0, 0, 0};
+        double engnmfc2 = 0;
+        int where2 = 0, top2 = 0;
+        R where_v2 = 0, top_v2 = 0;
+        std::vector<R> sum(m.numslv, R(0)), least(m.numslv, std::numeric_limits<R>::max()),
+            most(m.numslv, -std::numeric_limits<R>::max());
+        for (int k = 0; k < slvmax; ++k) {
+          if (tagpt[k] == tagslt) continue;
+          const int pti = m.uvspec[tagpt[k] - 1];
+          int iduv = 0;
+          bool top = false;
+          ermod::getiduv(m, p.slttype, pti, uvengy[k], iduv, top);
+          ++counts[iduv - 1];
+          sum[pti - 1] = sum[pti - 1] + uvengy[k];
+          least[pti - 1] = std::min(least[pti - 1], uvengy[k]);
+          most[pti - 1] = std::max(most[pti - 1], uvengy[k]);
+        }
+        const ermod::Counted counted{counts.data(), sum.data(), least.data(), most.data()};
+        const S st2 = ermod::update_histogram(p, t, m, w_sys, w_slt, volume, e0, nullptr, slvmax, nullptr, tagslt,
+                                              insdst2.data(), flceng2.data(), unused.data(), minuv2.data(), maxuv2.data(),
+                                              edens2.data(), eself2.data(), totals2, engnmfc2, where2, where_v2, top2,
+                                              top_v2, nullptr, &counted);
+        const bool same = st2 == st && insdst2 == insdst && engnmfc2 == engnmfc &&
+                          std::memcmp(flceng2.data(), flceng.data(), flceng.size() * sizeof(R)) == 0 &&
+                          std::memcmp(minuv2.data(), minuv.data(), minuv.size() * sizeof(R)) == 0 &&
+                          std::memcmp(maxuv2.data(), maxuv.data(), maxuv.size() * sizeof(R)) == 0 &&
+                          std::memcmp(edens2.data(), edens.data(), edens.size() * sizeof(double)) == 0 &&
+                          std::memcmp(eself2.data(), eself.data(), eself.size() * sizeof(double)) == 0;
+        expect(same, "update_histogram, molecules counted beforehand");
+      }
       // the first configuration sets the offset, so its factor of the
       // self-energy is one; the weight is that of the system and the
       // solute, the volume, and the factor for the net charge

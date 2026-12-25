@@ -125,6 +125,25 @@ void normalize_block(const EneParam& p, const EnergyMesh& mesh, int division, do
 //              already known (as iduv of getiduv), 0 where not; a
 //              known bin must be the one getiduv would give, and never
 //              the last bin of a species
+//   counted  : null, or what going through the molecules would give
+//              (see Counted); uvengy, tagpt and bins are then not
+//              looked at
+// The molecules of a solute configuration counted beforehand (on the
+// device, ermod_energy_counts), every bin known and none of them the
+// last of its species:
+//   counts (ermax)   the number of molecules in each bin
+//   sum (numslv)     the sum of the energies with each species, the
+//                    molecules added in the order of their slots
+//   least, most (numslv)  the smallest and the largest energy of each
+//                    species, or the largest and the smallest number
+//                    there is if it has no molecule
+struct Counted {
+  const int* counts;
+  const real_t* sum;
+  const real_t* least;
+  const real_t* most;
+};
+
 AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const EnergyMesh& mesh,
                                   real_t stat_weight_system, real_t stat_weight_solute,
                                   real_t volume, real_t uvengy0, const real_t* uvengy, int slvmax,
@@ -132,7 +151,7 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
                                   real_t* slnuv, real_t* minuv, real_t* maxuv, double* edens,
                                   double* eself, Totals& totals, double& engnmfc, int& where_pti,
                                   real_t& where_engval, int& top_pti, real_t& top_engval,
-                                  const int* bins = nullptr);
+                                  const int* bins = nullptr, const Counted* counted = nullptr);
 
 // Is solute molecule tagslt outside the region or the range of
 // structures that the settings restrict the analysis to? The geometry

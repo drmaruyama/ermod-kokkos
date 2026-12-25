@@ -61,7 +61,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     so that no single thread carries most of the work. The values are
     the same.
     * On a GPU the bins of the solute-solvent energies are found by a
-    kernel; the host only counts. The values are the same.
+    kernel, and the molecules are counted into them by another; the
+    energies no longer come to the host, except for a solute
+    configuration with a molecule whose bin the kernel leaves to the
+    host. The values are the same.
     * On a GPU the potential grids of the solute configurations
     (insertions) of a frame are made together, with one kernel and one
     batched transform, instead of half a dozen kernels per

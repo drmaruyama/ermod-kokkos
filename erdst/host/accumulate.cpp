@@ -189,7 +189,7 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
                                   real_t* flceng, real_t* slnuv, real_t* minuv, real_t* maxuv,
                                   double* edens, double* eself, Totals& totals, double& engnmfc,
                                   int& where_pti, real_t& where_engval, int& top_pti,
-                                  real_t& top_engval, const int* bins) {
+                                  real_t& top_engval, const int* bins, const Counted* counted) {
   using S = AccumulateStatus;
   const real_t warn_threshold = ERMOD_WP(1.0e3);
   where_pti = -1;
@@ -255,6 +255,15 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
 
   // ---- solute-solvent energies: how many molecules in each bin, and
   // the sum per species
+  if (counted != nullptr) {
+    // counted beforehand: what the loop below would leave
+    for (int q = 0; q < mesh.ermax; ++q) insdst[q] = counted->counts[q];
+    for (int q = 0; q < mesh.numslv; ++q) {
+      flceng[q] = counted->sum[q];
+      minuv[q + 1] = std::min(minuv[q + 1], counted->least[q]);
+      maxuv[q + 1] = std::max(maxuv[q + 1], counted->most[q]);
+    }
+  } else {
   for (int q = 0; q < mesh.ermax; ++q) insdst[q] = 0;
   for (int q = 0; q < mesh.numslv; ++q) flceng[q] = 0;
   for (int k = 0; k < slvmax; ++k) {
@@ -274,6 +283,7 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
     flceng[pti - 1] = flceng[pti - 1] + pairep;
     minuv[pti] = std::min(minuv[pti], pairep);
     maxuv[pti] = std::max(maxuv[pti], pairep);
+  }
   }
 
   if (soln)

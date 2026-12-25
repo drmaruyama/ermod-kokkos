@@ -67,6 +67,10 @@ int ermod_many_thread_paths();
 void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_stride, const double* uvcrd,
                        const int* uvmax, const int* uvsoft, const int* region_idx, const int* region_pecore,
                        const int* species, int maxdst, int slvmax, const real_t* uvengy, int* bins);
+void ermod_energy_counts(int numslv, int ermax, int maxdst, int slvmax, const int* species, const int* self_slot,
+                         const real_t* uvengy, const int* bins, int* counts, real_t* sum, real_t* least, real_t* most,
+                         int* undecided);
+void ermod_dev_to_host_part(void* host, std::int64_t bytes);
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
@@ -315,6 +319,14 @@ class Erdst {
   bool device_bins_ = false;
   std::vector<int> bins_;           // (slvmax, maxdst)
   std::vector<int> bin_species_;    // (slvmax) species of the molecule of every slot
+  // the molecules of every solute configuration counted on the device
+  // (ermod_energy_counts): per configuration the molecules per bin, and
+  // per species the sum, the smallest and the largest of the energies;
+  // "undecided" tells for which configurations the host has to go
+  // through the molecules itself, self_slot which slot is the solute
+  std::vector<int> counted_bins_;                              // (ermax, maxdst)
+  std::vector<real_t> counted_sum_, counted_least_, counted_most_;  // (numslv, maxdst)
+  std::vector<int> undecided_, self_slot_;                     // (maxdst)
   void find_bins();
   std::vector<char> skipcond_;      // (maxdst) solute outside the region
   std::vector<real_t> flceng_;      // (numslv, maxdst) with each species
@@ -690,6 +702,12 @@ void Erdst::engconst(const int stnum) {
       bins_.assign(static_cast<std::size_t>(slvmax_) * maxdst_, 0);
       bin_species_.assign(slvmax_, 0);
       dev_create(bins_);
+      counted_bins_.assign(static_cast<std::size_t>(m_.ermax) * maxdst_, 0);
+      counted_sum_.assign(static_cast<std::size_t>(m_.numslv) * maxdst_, real_t(0));
+      counted_least_ = counted_sum_;
+      counted_most_ = counted_sum_;
+      undecided_.assign(maxdst_, 1);
+      self_slot_.assign(maxdst_, -1);
     }
     frame_arrays_ready_ = true;
   }
@@ -735,7 +753,7 @@ void Erdst::engconst(const int stnum) {
     if (soln()) {
       get_uv_energy_soln();
       watch_.to(Stopwatch::copy);
-      dev_to_host(uvengy_);
+      if (!device_bins_) dev_to_host(uvengy_);
       watch_.to(Stopwatch::accumulate);
       find_bins();
       correlation_clear();
@@ -749,7 +767,7 @@ void Erdst::engconst(const int stnum) {
     } else {
       get_uv_energy_refs(stnum);
       watch_.to(Stopwatch::copy);
-      dev_to_host(uvengy_);
+      if (!device_bins_) dev_to_host(uvengy_);
       watch_.to(Stopwatch::accumulate);
       find_bins();
       correlation_clear();
@@ -922,15 +940,37 @@ void Erdst::get_uv_energy_refs(const int stnum) {
   }
 }
 
-// The bins of all the energies of the frame, on the device; the host
-// then only counts (update_histogram).
+// The bins of all the energies of the frame, and the molecules of
+// every solute configuration counted into them, on the device; the
+// host then takes the counts (update_histogram). Neither the energies
+// nor the bins come to the host, except those of a configuration with
+// a molecule whose bin the device leaves to the host: its molecules
+// are gone through here as without a device.
 void Erdst::find_bins() {
   if (!device_bins_) return;
   for (int k = 0; k < slvmax_; ++k) bin_species_[k] = m_.uvspec[tagpt_[k] - 1];
   ermod_energy_bins(soln() ? 1 : 0, m_.regular ? 1 : 0, m_.numslv, m_.ermax, EnergyMesh::regions + 2,
                     m_.uvcrd.data(), m_.uvmax.data(), m_.uvsoft.data(), m_.region_idx.data(),
                     m_.region_pecore.data(), bin_species_.data(), maxdst_, slvmax_, dev(uvengy_), dev(bins_));
-  dev_to_host(bins_);
+  // the slot of the solute of every configuration (solution system)
+  for (int cnt = 0; cnt < maxdst_; ++cnt) {
+    self_slot_[cnt] = -1;
+    if (!soln()) continue;
+    for (int k = 0; k < slvmax_; ++k)
+      if (tagpt_[k] == m_.sltlist[cnt]) {
+        self_slot_[cnt] = k;
+        break;
+      }
+  }
+  ermod_energy_counts(m_.numslv, m_.ermax, maxdst_, slvmax_, bin_species_.data(), self_slot_.data(), dev(uvengy_),
+                      dev(bins_), counted_bins_.data(), counted_sum_.data(), counted_least_.data(),
+                      counted_most_.data(), undecided_.data());
+  for (int cnt = 0; cnt < maxdst_; ++cnt) {
+    if (undecided_[cnt] == 0) continue;
+    const std::size_t at = static_cast<std::size_t>(slvmax_) * cnt;
+    ermod_dev_to_host_part(&uvengy_[at], static_cast<std::int64_t>(sizeof(real_t)) * slvmax_);
+    ermod_dev_to_host_part(&bins_[at], static_cast<std::int64_t>(sizeof(int)) * slvmax_);
+  }
 }
 
 // engproc::update_histogram
@@ -940,12 +980,23 @@ void Erdst::update_histogram(const int cnt) {
   real_t where_engval = 0, top_engval = 0;
   flceng_stored_[cnt - 1] = 1;
 
+  // counted on the device, unless a bin was left to the host
+  ermod::Counted counted{};
+  const ermod::Counted* counted_or_null = nullptr;
+  if (device_bins_ && undecided_[cnt - 1] == 0) {
+    counted.counts = &counted_bins_[static_cast<std::size_t>(m_.ermax) * (cnt - 1)];
+    counted.sum = &counted_sum_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)];
+    counted.least = &counted_least_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)];
+    counted.most = &counted_most_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)];
+    counted_or_null = &counted;
+  }
+
   const AccumulateStatus st = ermod::update_histogram(
       p_, t_, m_, stat_weight_system_, stat_weight_solute_, volume_, uvengy0_[cnt - 1],
       &uvengy_[static_cast<std::size_t>(slvmax_) * (cnt - 1)], slvmax_, tagpt_.data(), tagslt_, insdst_.data(),
       &flceng_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)], slnuv_.data(), minuv_.data(), maxuv_.data(),
       edens_.data(), eself_.data(), totals_, engnmfc, where_pti, where_engval, top_pti, top_engval,
-      device_bins_ ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr);
+      device_bins_ ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr, counted_or_null);
 
   auto show = [](const real_t engval, const int pti) {
     std::printf("  energy of %s for %s-th species\n", fortran::G(static_cast<double>(engval), 12, 4).c_str(),

@@ -92,6 +92,9 @@ void to_device(const ermod::DeviceView<T*>& view, const T* host, const int n) {
 struct BinScratch {
   ermod::DeviceView<double*> uvcrd;
   ermod::DeviceView<int*> first, uvmax, uvsoft, region_idx, region_pecore, species;
+  // of ermod_energy_counts
+  ermod::DeviceView<int*> self_slot, undecided, counts;
+  ermod::DeviceView<real_t*> sum, least, most;
 };
 BinScratch& bin_scratch() {
   static BinScratch s;
@@ -559,6 +562,95 @@ void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_
         bins(k, cnt) = idmin + idpti;
       });
   Kokkos::fence("ermod::energy_bins");
+}
+
+// What the histograms need of the solute-solvent energies of a frame,
+// once their bins are known (ermod_energy_bins): for every solute
+// configuration cnt,
+//   counts(q, cnt)      the number of solvent molecules in bin q + 1,
+//   sum(pti, cnt)       the sum of the energies with species pti + 1,
+//                       the molecules added in the order of their slots,
+//   least, most(pti, cnt)  the smallest and the largest of them
+//                       (the largest and the smallest number there is
+//                       if the species has no molecule),
+//   undecided(cnt)      the number of molecules whose bin is 0 ("let
+//                       the host find it"): the host then goes through
+//                       the molecules of that configuration as it
+//                       always did, and what is given here for it is
+//                       of no use.
+// The slot self_slot(cnt), if not negative, is the solute of that
+// configuration and is left out.
+//
+// One thread per configuration goes through the slots in order: the
+// sum of a species is then the sum the host forms, to the last bit,
+// and nothing is added by two threads.
+//
+// Host arrays: species (slvmax, see ermod_energy_bins), self_slot
+// (maxdst), and the results counts (ermax, maxdst), sum, least, most
+// (numslv, maxdst), undecided (maxdst). On the device: uvengy and bins
+// (slvmax, maxdst).
+void ermod_energy_counts(int numslv, int ermax, int maxdst, int slvmax, const int* species_host,
+                         const int* self_slot_host, const ermod::real_t* uvengy_p, const int* bins_p,
+                         int* counts_host, ermod::real_t* sum_host, ermod::real_t* least_host,
+                         ermod::real_t* most_host, int* undecided_host) {
+  if (maxdst <= 0 || slvmax <= 0 || ermax <= 0 || numslv <= 0) return;
+  BinScratch& scratch = bin_scratch();
+  const std::size_t ncount = static_cast<std::size_t>(ermax) * maxdst;
+  const std::size_t nspec = static_cast<std::size_t>(numslv) * maxdst;
+  CorrScratch::grow(scratch.species, "ermod::bins::species", slvmax);
+  CorrScratch::grow(scratch.self_slot, "ermod::counts::self_slot", maxdst);
+  CorrScratch::grow(scratch.undecided, "ermod::counts::undecided", maxdst);
+  CorrScratch::grow(scratch.counts, "ermod::counts::counts", ncount);
+  CorrScratch::grow(scratch.sum, "ermod::counts::sum", nspec);
+  CorrScratch::grow(scratch.least, "ermod::counts::least", nspec);
+  CorrScratch::grow(scratch.most, "ermod::counts::most", nspec);
+  to_device(scratch.species, species_host, slvmax);
+  to_device(scratch.self_slot, self_slot_host, maxdst);
+  const ermod::DeviceView<const int*> species = scratch.species, self_slot = scratch.self_slot;
+  const ermod::DeviceView<int*> undecided = scratch.undecided, counts = scratch.counts;
+  const ermod::DeviceView<real_t*> sum = scratch.sum, least = scratch.least, most = scratch.most;
+  const ResidentView<const real_t**> uvengy(uvengy_p, slvmax, maxdst);
+  const ResidentView<const int**> bins(bins_p, slvmax, maxdst);
+  const real_t huge = std::numeric_limits<real_t>::max();
+
+  Kokkos::parallel_for(
+      "ermod::energy_counts", Kokkos::RangePolicy<ermod::ExecSpace>(0, maxdst), KOKKOS_LAMBDA(const int cnt) {
+        const std::size_t c0 = static_cast<std::size_t>(ermax) * cnt, s0 = static_cast<std::size_t>(numslv) * cnt;
+        for (int q = 0; q < ermax; ++q) counts(c0 + q) = 0;
+        for (int q = 0; q < numslv; ++q) {
+          sum(s0 + q) = 0;
+          least(s0 + q) = huge;
+          most(s0 + q) = -huge;
+        }
+        int open = 0;
+        const int self = self_slot(cnt);
+        for (int k = 0; k < slvmax; ++k) {
+          if (k == self) continue;
+          const int iduv = bins(k, cnt), pti = species(k);
+          if (iduv <= 0 || iduv > ermax || pti <= 0 || pti > numslv) {
+            ++open;
+            continue;
+          }
+          const real_t v = uvengy(k, cnt);
+          counts(c0 + iduv - 1) = counts(c0 + iduv - 1) + 1;
+          sum(s0 + pti - 1) = sum(s0 + pti - 1) + v;
+          // as std::min and std::max take them: the earlier one stays
+          // unless the later is smaller (larger)
+          if (v < least(s0 + pti - 1)) least(s0 + pti - 1) = v;
+          if (most(s0 + pti - 1) < v) most(s0 + pti - 1) = v;
+        }
+        undecided(cnt) = open;
+      });
+  Kokkos::fence("ermod::energy_counts");
+
+  using Kokkos::subview;
+  using std::make_pair;
+  Kokkos::deep_copy(ermod::FortranView<int*>(counts_host, ncount), subview(scratch.counts, make_pair(std::size_t(0), ncount)));
+  Kokkos::deep_copy(ermod::FortranView<real_t*>(sum_host, nspec), subview(scratch.sum, make_pair(std::size_t(0), nspec)));
+  Kokkos::deep_copy(ermod::FortranView<real_t*>(least_host, nspec), subview(scratch.least, make_pair(std::size_t(0), nspec)));
+  Kokkos::deep_copy(ermod::FortranView<real_t*>(most_host, nspec), subview(scratch.most, make_pair(std::size_t(0), nspec)));
+  Kokkos::deep_copy(ermod::FortranView<int*>(undecided_host, maxdst),
+                    subview(scratch.undecided, make_pair(std::size_t(0), static_cast<std::size_t>(maxdst))));
 }
 
 // residual_ene: for cnt = 1..maxdst, k = 1..slvmax, subtracts from
