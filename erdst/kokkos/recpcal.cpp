@@ -284,6 +284,7 @@ struct SoluteScratch {
   ermod::DeviceView<int***> grdval_batch;      // (3, stmax, slots)
   ermod::DeviceView<int*> tagslt_batch;        // molecule of every slot
   ermod::DeviceView<complex_t****> rcp_batch;  // (ms1/2 + 1, ms2, ms3, slots)
+  ermod::DeviceView<real_t*> self_batch;       // self-energy of every slot
 };
 SoluteScratch& solute_scratch() {
   static SoluteScratch s;
@@ -472,8 +473,10 @@ ermod::real_t ermod_recpcal_solute_grid(
 //   grdval_host (3, stmax, nbatch)         and their grid points
 //   self_energy_host (nbatch)              out
 //
-// The sum for the self-energy stays slot by slot, with the kernel of
-// ermod_recpcal_solute_grid.
+// Where several numbers are added -- the charges on a grid point, the
+// terms of the self-energy -- the order is that of a single thread
+// going through the sites, or through the grid, one after the other,
+// so that the result does not depend on how the threads run.
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
                                 const ermod::real_t* splval_host, const int* grdval_host,
@@ -544,24 +547,40 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   void* const plans = ermod_fft_batch_plan(ms1, ms2, ms3, nbatch, grids_p, rcp_p);
   ermod_fft_batch_r2c(plans, grids_p, rcp_p);
 
-  // ---- 3. self-energy, slot by slot (see above)
+  // ---- 3. self-energy: one thread per slot, which goes through the
+  // grid of the slot in the order of the memory. A sum taken by many
+  // threads would depend on how the kernel is divided among them; this
+  // one is the sum of the single thread of the CPU version, term by
+  // term.
   const bool ms1_even = (ms1 % 2 == 0);
   const ResidentView<const real_t*> engfac_flat(engfac_p, nhalf);
-  for (int b = 0; b < nbatch; ++b) {
-    const ResidentView<const complex_t*> rcpslt_flat(rcp_p + static_cast<std::int64_t>(nhalf) * b, nhalf);
-    real_t self_energy = 0;
-    Kokkos::parallel_reduce(
-        "ermod::recpcal::self_energy",
-        Kokkos::RangePolicy<ermod::ExecSpace>(0, nhalf),
-        KOKKOS_LAMBDA(const int idx, real_t& sum) {
-          const int i = idx % cc;
-          const complex_t z = rcpslt_flat(idx);
-          const real_t e = engfac_flat(idx) * (z.real() * z.real() + z.imag() * z.imag());
-          sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
-        },
-        self_energy);
-    self_energy_host[b] = self_energy;
+  if (static_cast<int>(scratch.self_batch.extent(0)) < nbatch) {
+    scratch.self_batch = ermod::DeviceView<real_t*>();
+    scratch.self_batch = ermod::DeviceView<real_t*>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::self_batch"), Kokkos::WithoutInitializing), nbatch);
   }
+  const ermod::DeviceView<real_t*> self_batch = scratch.self_batch;
+  const int nrow = ms2 * ms3;
+  {
+    const ResidentView<const complex_t*> rcp_read(rcp_p, static_cast<std::int64_t>(nhalf) * nbatch);
+    Kokkos::parallel_for(
+        "ermod::recpcal::self_energy_batch", Kokkos::RangePolicy<ermod::ExecSpace>(0, nbatch),
+        KOKKOS_LAMBDA(const int b) {
+          const std::int64_t base = static_cast<std::int64_t>(nhalf) * b;
+          real_t sum = 0;
+          for (int row = 0; row < nrow; ++row) {
+            const int at = row * cc;
+            for (int i = 0; i < cc; ++i) {
+              const complex_t z = rcp_read(base + at + i);
+              const real_t e = engfac_flat(at + i) * (z.real() * z.real() + z.imag() * z.imag());
+              sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
+            }
+          }
+          self_batch(b) = sum;
+        });
+  }
+  Kokkos::deep_copy(ermod::FortranView<real_t*>(self_energy_host, nbatch),
+                    Kokkos::subview(self_batch, std::pair<int, int>(0, nbatch)));
 
   // ---- 4. Green's function
   const std::int64_t nall = static_cast<std::int64_t>(nhalf) * nbatch;
