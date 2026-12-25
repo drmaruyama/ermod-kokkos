@@ -34,6 +34,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     (insertions) of a frame are made together, with one kernel and one
     batched transform, instead of half a dozen kernels per
     configuration.
+    * On a GPU the charges of the solute are spread over the grid in a
+    fixed order. Before, the order depended on how the threads
+    happened to run, and with a solute of more than a few dozen sites
+    the last digits of the results differed from run to run.
     * cmake and erdst warn when the program is built without
     optimization.
     * Environment variable ERMOD_DEBUG: prints the terms of the
