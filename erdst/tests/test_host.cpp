@@ -22,6 +22,7 @@
 // of the Fortran routine. (test_iniparam.f90 compares the same files
 // with that routine itself.)
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,7 @@
 #include <bit>
 #include <cstdint>
 
+#include "erf_single.hpp"
 #include "accumulate.hpp"
 #include "bestfit.hpp"
 #include "ene_param.hpp"
@@ -121,6 +123,34 @@ class SoluteFrames final : public ermod::FrameSource {
 
 int main() {
   const bool dbl = (sizeof(R) == 8);
+
+  // ------------------------------------------------- erf_single
+  // against the error function in double precision: the nearest
+  // single-precision number, or the one next to it
+  {
+    double worst = 0;
+    long not_nearest = 0, count = 0;
+    for (long q = 0; q < 4000000; ++q) {
+      const float x = static_cast<float>(4.5 * (static_cast<double>(q) + 0.37) / 4000000.0);
+      const double exact = std::erf(static_cast<double>(x));
+      const float got = ermod::erf_single(x);
+      worst = std::max(worst, std::fabs(static_cast<double>(got) - exact));
+      if (got != static_cast<float>(exact)) ++not_nearest;
+      ++count;
+    }
+    double worst_relative = 0;  // small arguments
+    for (float x = 1.0e-30f; x < 1.0f; x *= 1.003f) {
+      const double exact = std::erf(static_cast<double>(x));
+      worst_relative = std::max(worst_relative, std::fabs(static_cast<double>(ermod::erf_single(x)) - exact) / exact);
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const bool ok = worst <= 6.0e-8 && not_nearest * 10000 <= count && worst_relative <= 1.3e-7 &&
+                    ermod::erf_single(0.0f) == 0.0f && ermod::erf_single(4.0f) == 1.0f &&
+                    ermod::erf_single(1.0e10f) == 1.0f && std::isnan(ermod::erf_single(nan));
+    std::printf("erf_single: largest error %.3g, not the nearest number in %ld of %ld, largest relative error below 1: %.3g\n",
+                worst, not_nearest, count, worst_relative);
+    expect(ok, "erf_single");
+  }
 
   // ------------------------------------------------------------ random
   // Known answers. The first two sets are the published test vectors of

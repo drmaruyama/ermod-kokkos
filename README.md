@@ -186,6 +186,13 @@ mpirun -np 8 erdst         # eight processes
   real space, reciprocal space, accumulation, output, ...). With
   several processes, the mean over the processes and the largest value
   among them.
+- On a CPU (Kokkos Serial, single precision) the error function of
+  the Coulomb term in real space is worked out by `erdst` itself, in a
+  form the compiler can vectorize, and no longer by the C library. The
+  two agree to within the last place of single precision. With the
+  environment variable `ERMOD_LIBM_ERF` set (to anything but `0`) the
+  function of the C library is used; the run is slower and its results
+  are those of earlier versions to the last digit.
 - With the environment variable `ERMOD_DEBUG` set, the terms of the
   self-energy of every insertion are printed to standard error.
 

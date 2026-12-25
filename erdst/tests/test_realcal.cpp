@@ -36,6 +36,7 @@ using R = ermod::real_t;
 
 extern "C" {
 void ermod_realcal_set_pretest(int mode);
+void ermod_realcal_set_library_erf(int choice);
 std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext,
@@ -171,6 +172,11 @@ double pair_reference(const ermod::PairParams& p, const System& s, int ati,
 int main(int argc, char** argv) {
   Kokkos::initialize(argc, argv);
   int nfail = 0;
+  // The comparisons bit for bit below need one and the same error
+  // function everywhere: that of the C library. The faster one of the
+  // batches of a single thread (ermod::erf_single) is compared with it
+  // within a tolerance.
+  ermod_realcal_set_library_erf(1);
   {
     std::mt19937 rng(12345);
     std::uniform_real_distribution<double> U(0, 1);
@@ -321,9 +327,16 @@ int main(int argc, char** argv) {
 
           // ---- the same with every pair of sites looked at: the test
           // of the molecules as a whole must not change a single bit
+          // and, second, with the other error function of the batches
+          // of a single thread: the same within the last places
+          bool same_bits = true;
+          for (int variant = 0; variant < 2; ++variant) {
           std::vector<R> uv_all(slvmax * ncol, R(0.25));
           auto d_uv_all = to_device("uvengy_all", uv_all);
-          ermod_realcal_set_pretest(0);
+          if (variant == 0)
+            ermod_realcal_set_pretest(0);
+          else
+            ermod_realcal_set_library_erf(0);
           switch (kernel) {
             case SOLN:
               ermod_realcal_soln(&p, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
@@ -343,8 +356,16 @@ int main(int argc, char** argv) {
               break;
           }
           ermod_realcal_set_pretest(1);
+          ermod_realcal_set_library_erf(1);
           Kokkos::deep_copy(ermod::FortranView<R*>(uv_all.data(), uv_all.size()), d_uv_all);
-          const bool same_bits = (std::memcmp(uv.data(), uv_all.data(), uv.size() * sizeof(R)) == 0);
+          if (variant == 0) {
+            same_bits = same_bits && (std::memcmp(uv.data(), uv_all.data(), uv.size() * sizeof(R)) == 0);
+          } else {
+            for (std::size_t q = 0; q < uv.size(); ++q)
+              if (!(std::fabs(double(uv[q]) - double(uv_all[q])) <= 1.0e-4 * (1.0 + std::fabs(double(uv[q])))))
+                same_bits = false;
+          }
+          }
 
           double maxdiff = 0, maxref = 0;
           int nonzero = 0;

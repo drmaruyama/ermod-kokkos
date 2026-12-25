@@ -15,9 +15,18 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     configurations of a frame in one step on the device instead of one
     step per configuration. The values are the same.
     * CPU (Kokkos Serial): in real space the pairs of sites of a
-    solvent molecule with the solute are worked out in batches, so
-    that the compiler can use vector instructions for all but the
-    error function. The values are the same.
+    solvent molecule with the solute are worked out in batches, and the
+    sites of the solute within reach of the molecule are found by a
+    loop over plain arrays, so that the compiler can use vector
+    instructions.
+    * CPU (Kokkos Serial, single precision): the error function of the
+    Coulomb term in real space is worked out by erdst itself
+    (polynomials in double precision, rounded; the nearest
+    single-precision number in all but a few cases in a million) and
+    no longer by the C library, which is off by one step for about two
+    arguments in a hundred. Results change in the last digits.
+    Environment variable ERMOD_LIBM_ERF: the function of the C library
+    as before, for results identical to those of earlier versions.
     * CPU (Kokkos Serial): the reciprocal-space energies with the
     solvent molecules are worked out for several solute configurations
     (insertions) side by side. The values are the same.

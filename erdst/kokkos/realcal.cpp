@@ -35,9 +35,11 @@
 //   uvengy          (slvmax, number of solute configurations), updated
 
 #include "ermod_kokkos.hpp"
+#include "erf_single.hpp"
 #include "pair_energy.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <cmath>
@@ -296,6 +298,22 @@ struct PairLayout {
 
 constexpr int pair_batch_max = 384;
 
+// Which error function the batches use: 0 = ermod::erf_single, which
+// the compiler works out for several pairs at once (single precision
+// only), 1 = that of the C library, pair by pair, as ermod::pair_energy
+// does. The two differ in the last place for a few arguments in a
+// hundred. The environment variable ERMOD_LIBM_ERF (anything but 0)
+// asks for the library: the results are then those of the kernel
+// below to the last bit.
+int& library_erf() {
+  static int choice = [] {
+    if (!std::is_same_v<real_t, float>) return 1;
+    const char* env = std::getenv("ERMOD_LIBM_ERF");
+    return (env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0')) ? 1 : 0;
+  }();
+  return choice;
+}
+
 // lj and cl of n pairs; x1, x2, x3 are the differences of the
 // coordinates as they are given to ermod::pair_energy. rst and arg are
 // work space.
@@ -344,8 +362,13 @@ void pair_energy_batch(const ermod::PairParams& p, const int n, const real_t* ER
     shell[nshell] = j;
     nshell += (!(r > upljcut) && r > lwljcut) ? 1 : 0;
   }
-  for (int j = 0; j < n; ++j) cl[j] = 0;  // in the place of erf where it is not needed
-  for (int m = 0; m < ninside; ++m) cl[inside[m]] = std::erf(arg[inside[m]]);
+  if (library_erf() != 0) {
+    for (int j = 0; j < n; ++j) cl[j] = 0;  // in the place of erf where it is not needed
+    for (int m = 0; m < ninside; ++m) cl[inside[m]] = std::erf(arg[inside[m]]);
+  } else {
+    // for all pairs: cheaper than picking those within the cutoff
+    for (int j = 0; j < n; ++j) cl[j] = static_cast<real_t>(ermod::erf_single(static_cast<float>(arg[j])));
+  }
   for (int j = 0; j < n; ++j) {
     const real_t r = rst[j];
     const real_t c = qq[j] * (one - cl[j]) / r;
@@ -698,6 +721,16 @@ void realcal_release() { spheres() = Spheres(); }
 }  // namespace ermod
 
 extern "C" {
+
+// For the tests: the error function of the batches of a single thread,
+// 1 = that of the C library, 0 = ermod::erf_single (see library_erf).
+void ermod_realcal_set_library_erf(int choice) {
+#if defined(KOKKOS_ENABLE_SERIAL)
+  if (std::is_same_v<ermod::real_t, float>) library_erf() = choice;
+#else
+  (void)choice;
+#endif
+}
 
 // For the tests: 1 = leave out molecules too far apart (the default),
 // 0 = look at every pair of sites, 2 = as 1 and count the pairs of
