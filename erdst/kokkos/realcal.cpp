@@ -404,11 +404,18 @@ void site_lanes(const ermod::PairParams& p, const int n, const int whole, const 
     // for all pairs: cheaper than picking those within the cutoff
     erf_of_all(n, whole, arg, cl);
   }
+  // The Coulomb term of every pair, then the cutoffs in a loop of
+  // their own. In one loop the compiler moves the division to the pairs
+  // within the cutoff, as the only ones that use it, and a loop with an
+  // operation that is done for some elements only is turned into
+  // vector instructions with AVX-512 alone.
+  for (int j = 0; j < whole; ++j) {
+    const real_t qq = cq[j] * qj;
+    cl[j] = qq * (one - cl[j]) / rst[j];
+  }
   for (int j = 0; j < whole; ++j) {
     const real_t r = rst[j];
-    const real_t qq = cq[j] * qj;
-    const real_t c = qq * (one - cl[j]) / r;
-    cl[j] = (r >= reelcut) ? real_t(0) : c;
+    cl[j] = (r >= reelcut) ? real_t(0) : cl[j];
     lj[j] = (r > upljcut) ? real_t(0) : lj[j];
   }
   // a pair in the switching range of the Lennard-Jones term
@@ -534,9 +541,15 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
           for (int is = 0; is < ismax; ++is) {
             real_t t1 = std::fabs(px[is] - c1), t2 = std::fabs(py[is] - c2), t3 = std::fabs(pz[is] - c3);
             odd |= (t1 > f1) | (t2 > f2) | (t3 > f3);
-            t1 = (t1 > h1) ? std::fabs(l1 - t1) : t1;
-            t2 = (t2 > h2) ? std::fabs(l2 - t2) : t2;
-            t3 = (t3 > h3) ? std::fabs(l3 - t3) : t3;
+            // the nearer of the image in the cell and the next one:
+            // the smaller of t and |l - t|, which is |l - t| exactly
+            // when t > h (l = h + h). Both are worked out for every
+            // site and one is chosen, for the reason given in
+            // site_lanes.
+            const real_t u1 = std::fabs(l1 - t1), u2 = std::fabs(l2 - t2), u3 = std::fabs(l3 - t3);
+            t1 = (u1 < t1) ? u1 : t1;
+            t2 = (u2 < t2) ? u2 : t2;
+            t3 = (u3 < t3) ? u3 : t3;
             pn[is] = (t1 * t1 + t2 * t2 + t3 * t3 > site_limit2) ? 0 : 1;
           }
           if (odd != 0)  // sites far outside the cell: the careful way
