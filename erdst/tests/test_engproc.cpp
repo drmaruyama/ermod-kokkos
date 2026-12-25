@@ -133,15 +133,17 @@ int main(int argc, char** argv) {
           }
         }
       }
-      // the two ways through the matrix, from the same start: the
-      // same bits (0: the way that suits this execution space)
+      // the three ways through the matrix, from the same start: the
+      // same bits (0: the way that suits this execution space; 3, by
+      // whole columns, is by columns except with Kokkos Serial)
       const std::vector<double> before = to_host(d_ecorr);
-      std::vector<double> by_columns, by_pairs;
-      for (int method = 2; method >= 0; --method) {
+      std::vector<double> by_columns, by_pairs, by_whole_columns;
+      for (int method = 3; method >= 0; --method) {
         auto d_work = to_device("ecorr_work", before);
         ermod_ecorr_set_method(method);
         ermod_ecorr_update(ermax, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
         ermod_ecorr_set_method(0);
+        if (method == 3) by_whole_columns = to_host(d_work);
         if (method == 2) by_pairs = to_host(d_work);
         if (method == 1) by_columns = to_host(d_work);
         if (method == 0) Kokkos::deep_copy(d_ecorr, d_work);
@@ -149,9 +151,10 @@ int main(int argc, char** argv) {
       check(round == 0 ? "ecorr_update" : "ecorr_update, again", to_host(d_ecorr), want);
       const std::vector<double> chosen = to_host(d_ecorr);
       const bool same = (std::memcmp(by_columns.data(), by_pairs.data(), by_pairs.size() * sizeof(double)) == 0) &&
+                        (std::memcmp(by_columns.data(), by_whole_columns.data(), by_pairs.size() * sizeof(double)) == 0) &&
                         (std::memcmp(by_columns.data(), chosen.data(), chosen.size() * sizeof(double)) == 0);
-      std::printf("%-28s by columns and by pairs: %s\n", round == 0 ? "ecorr_update" : "ecorr_update, again",
-                  same ? "same bits  ok" : "DIFFERENT  FAIL");
+      std::printf("%-28s by columns, by whole columns and by pairs: %s\n",
+                  round == 0 ? "ecorr_update" : "ecorr_update, again", same ? "same bits  ok" : "DIFFERENT  FAIL");
       if (!same) ++nfail;
     }
 
@@ -161,6 +164,59 @@ int main(int argc, char** argv) {
 
     ermod_ecorr_clear(ermax, d_ecorr.data());
     check("ecorr_clear", to_host(d_ecorr), std::vector<double>(ermax * ermax, 0.0));
+
+    // ---- the same for frames of the size of a calculation, so that
+    // the way by whole columns is the one chosen for a single thread,
+    // with more configurations per column than it adds in one pass,
+    // and (second case) with the rows taken in several stretches
+    for (int shape = 0; shape < 2; ++shape) {
+      const int big = (shape == 0) ? 300 : 120;
+      const int nconf = (shape == 0) ? 43 : 2100;
+      std::vector<double> start(static_cast<std::size_t>(big) * big, 0.0);
+      // some bins never occupied, and a matrix that is not empty
+      for (int q = 0; q < big; ++q)
+        for (int p = 0; p < big; ++p)
+          if (q % 5 != 3 && p % 5 != 3) start[p + static_cast<std::size_t>(big) * q] = U(rng);
+      std::vector<double> big_want = start, weight(nconf);
+      std::vector<int> first(1, 0), bin, count;
+      for (int c = 0; c < nconf; ++c) {
+        weight[c] = 0.1 + U(rng);
+        std::vector<int> insdst(big, 0);
+        for (int q = 0; q < big; ++q)
+          if (q % 5 != 3 && U(rng) < 0.6) insdst[q] = 1 + int(U(rng) * 300);
+        for (int q = 0; q < big; ++q)
+          if (insdst[q] != 0) {
+            bin.push_back(q);
+            count.push_back(insdst[q]);
+          }
+        first.push_back(static_cast<int>(bin.size()));
+        for (int iduv = 0; iduv < big; ++iduv) {
+          const int k = insdst[iduv];
+          if (k == 0) continue;
+          for (int iduvp = 0; iduvp < big; ++iduvp) {
+            const int q = insdst[iduvp];
+            if (q == 0) continue;
+            big_want[iduvp + static_cast<std::size_t>(big) * iduv] =
+                big_want[iduvp + static_cast<std::size_t>(big) * iduv] + weight[c] * double(float(k)) * double(float(q));
+          }
+        }
+      }
+      std::vector<double> result[4];
+      for (int method = 3; method >= 0; --method) {
+        auto d_work = to_device("ecorr_work", start);
+        ermod_ecorr_set_method(method);
+        ermod_ecorr_update(big, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
+        ermod_ecorr_set_method(0);
+        result[method] = to_host(d_work);
+      }
+      const char* const label = (shape == 0) ? "ecorr_update, larger" : "ecorr_update, many";
+      check(label, result[0], big_want);
+      bool same = true;
+      for (int method = 1; method <= 3; ++method)
+        same = same && (std::memcmp(result[0].data(), result[method].data(), result[0].size() * sizeof(double)) == 0);
+      std::printf("%-28s by columns, by whole columns and by pairs: %s\n", label, same ? "same bits  ok" : "DIFFERENT  FAIL");
+      if (!same) ++nfail;
+    }
 
     // ---- residual term and clearing of uvengy
     const int nummol = 12, maxdst = 3, slvmax_alloc = 11;

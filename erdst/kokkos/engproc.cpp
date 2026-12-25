@@ -24,6 +24,7 @@
 
 #include "ermod_kokkos.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -98,15 +99,137 @@ BinScratch& bin_scratch() {
 }
 
 // How ermod_ecorr_update goes through the matrix: 0 = as suits the
-// execution space, 1 = by columns, 2 = by pairs of bins. 1 and 2 are
-// for the tests.
+// execution space, 1 = by columns, 2 = by pairs of bins, 3 = by whole
+// columns (Kokkos Serial only; elsewhere the same as 1). 1 to 3 are for
+// the tests.
 int& corr_method() {
   static int method = 0;
   return method;
 }
 
+#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#define ERMOD_RESTRICT __restrict
+#else
+#define ERMOD_RESTRICT
+#endif
+
+// The correlation histogram by whole columns, for a single thread on
+// the host (see ermod_ecorr_update). ecorr is the matrix itself;
+// active (nactive) are the bins occupied in some configuration, in
+// ascending order; the other arguments are the lists of
+// ermod_ecorr_update, on the host.
+//
+// table(a, c) = molecules of configuration c in bin active(a), as the
+// single-precision number the terms are made of, 0 if there are none.
+// For a column q, rows active(a) are taken out of the matrix side by
+// side, and each configuration c that occupies q adds wk * table(a, c)
+// to all of them: a loop over plain arrays without indices, which the
+// compiler turns into vector instructions. Eight configurations are
+// added in one pass over the rows, one after the other for each row.
+//
+// The rows are taken a stretch at a time, all columns for one stretch
+// before the next, so that the part of the table in use stays in the
+// cache of the processor.
+//
+// A row the configuration does not occupy gets wk * 0 added, which
+// leaves the element as it is: adding zero of either sign changes
+// nothing but -0 into +0, and an element is never -0 (the matrix
+// starts from 0, and a sum is -0 only if both its terms are). The
+// other rows get the term of the other ways, in the same order.
+
+// col[a] += w[i] * d[i][a] for a < n, for i = 0 .. 7 in this order
+// for every a
+void add_eight(const int n, double* ERMOD_RESTRICT col, const float* const* d, const double* w) {
+  const float* ERMOD_RESTRICT d0 = d[0];
+  const float* ERMOD_RESTRICT d1 = d[1];
+  const float* ERMOD_RESTRICT d2 = d[2];
+  const float* ERMOD_RESTRICT d3 = d[3];
+  const float* ERMOD_RESTRICT d4 = d[4];
+  const float* ERMOD_RESTRICT d5 = d[5];
+  const float* ERMOD_RESTRICT d6 = d[6];
+  const float* ERMOD_RESTRICT d7 = d[7];
+  const double w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4], w5 = w[5], w6 = w[6], w7 = w[7];
+  for (int a = 0; a < n; ++a) {
+    double v = col[a];
+    v = v + w0 * static_cast<double>(d0[a]);
+    v = v + w1 * static_cast<double>(d1[a]);
+    v = v + w2 * static_cast<double>(d2[a]);
+    v = v + w3 * static_cast<double>(d3[a]);
+    v = v + w4 * static_cast<double>(d4[a]);
+    v = v + w5 * static_cast<double>(d5[a]);
+    v = v + w6 * static_cast<double>(d6[a]);
+    v = v + w7 * static_cast<double>(d7[a]);
+    col[a] = v;
+  }
+}
+
+// col[a] += w * d[a] for a < n
+void add_one(const int n, double* ERMOD_RESTRICT col, const float* ERMOD_RESTRICT d, const double w) {
+  for (int a = 0; a < n; ++a) col[a] = col[a] + w * static_cast<double>(d[a]);
+}
+
+void ecorr_by_whole_columns(const int ermax, const int nconf, const int nactive, const int* active,
+                            const double* weight, const int* first, const int* bin, const int* count,
+                            const int* col_first, const int* col_conf, const int* col_count, double* ecorr,
+                            std::vector<float>& table, std::vector<double>& factor, std::vector<double>& column) {
+  const std::size_t na = static_cast<std::size_t>(nactive);
+  std::vector<int> place(static_cast<std::size_t>(ermax), -1);
+  for (int a = 0; a < nactive; ++a) place[active[a]] = a;
+  table.assign(na * static_cast<std::size_t>(nconf), 0.0f);
+  for (int c = 0; c < nconf; ++c) {
+    float* const row = table.data() + na * static_cast<std::size_t>(c);
+    for (int r = first[c]; r < first[c + 1]; ++r) row[place[bin[r]]] = static_cast<float>(count[r]);
+  }
+  // as in Fortran: engnmfc * real(k) * real(q), with the counts
+  // converted through single precision; wk = engnmfc * real(k) for
+  // every entry of the lists of the columns
+  const int nent = col_first[ermax];
+  factor.resize(static_cast<std::size_t>(nent));
+  for (int e = 0; e < nent; ++e)
+    factor[e] = weight[col_conf[e]] * static_cast<double>(static_cast<float>(col_count[e]));
+
+  // rows per stretch: the stretches of all configurations in a quarter
+  // of a megabyte
+  int stretch = static_cast<int>((std::size_t(1) << 18) / (sizeof(float) * static_cast<std::size_t>(nconf)));
+  stretch = std::max(32, std::min(stretch, nactive)) / 8 * 8;
+  column.resize(static_cast<std::size_t>(stretch));
+  double* const col = column.data();
+  const float* const tab = table.data();
+  const double* const wk = factor.data();
+
+  for (int a0 = 0; a0 < nactive; a0 += stretch) {
+    const int n = std::min(stretch, nactive - a0);
+    const int* const rows = active + a0;
+    for (int aq = 0; aq < nactive; ++aq) {
+      const int iduv = active[aq];
+      double* const whole = ecorr + static_cast<std::size_t>(ermax) * iduv;
+      for (int a = 0; a < n; ++a) col[a] = whole[rows[a]];
+      const int end = col_first[iduv + 1];
+      int e = col_first[iduv];
+      for (; e + 8 <= end; e += 8) {
+        const float* d[8];
+        for (int i = 0; i < 8; ++i) d[i] = tab + na * static_cast<std::size_t>(col_conf[e + i]) + a0;
+        add_eight(n, col, d, wk + e);
+      }
+      for (; e < end; ++e) add_one(n, col, tab + na * static_cast<std::size_t>(col_conf[e]) + a0, wk[e]);
+      for (int a = 0; a < n; ++a) whole[rows[a]] = col[a];
+    }
+  }
+}
+
+// work space of ecorr_by_whole_columns
+struct WholeColumns {
+  std::vector<float> table;
+  std::vector<double> factor, column;
+};
+WholeColumns& whole_columns() {
+  static WholeColumns w;
+  return w;
+}
+
 namespace ermod {
 void engproc_release() {
+  whole_columns() = WholeColumns();
   corr_scratch() = CorrScratch();
   bin_scratch() = BinScratch();
 }
@@ -163,13 +286,19 @@ void ermod_ecorr_divide(int ermax, double divisor, double* ecorr_p) {
 // in ascending order, with count(...) molecules in each. All arrays
 // are on the host; indices start from 0.
 //
-// Two ways to go through the matrix, with the same terms in the same
+// Three ways to go through the matrix, with the same terms in the same
 // order for every element, hence the same result:
 //
 //   by columns: one thread per column q, which walks through the
 //     configurations that occupy bin q and, for each, through the bins
-//     it occupies. Nothing but the additions themselves is done; the
-//     way for a single thread (Kokkos Serial).
+//     it occupies. Nothing but the additions themselves is done.
+//   by whole columns: the same walk, but a configuration adds to all
+//     the rows occupied in some configuration of the frame, zero to
+//     those it does not occupy itself (ecorr_by_whole_columns). More
+//     additions, each of them several times cheaper: no indices, hence
+//     vector instructions. The way for a single thread (Kokkos Serial)
+//     unless the configurations have few bins in common, in which case
+//     it is by columns.
 //   by pairs: one thread per element (p, q) of the bins occupied in
 //     at least one configuration, which walks through the
 //     configurations that occupy bin q and looks up in a table whether
@@ -199,6 +328,39 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
       col_count[at] = count_p[e];
     }
 
+  // ---- which way
+  bool by_pairs = (corr_method() == 2);
+  if (corr_method() == 0) by_pairs = ermod::many_thread_paths();
+  // the bins occupied in some configuration: only these rows and
+  // columns of the matrix change
+  std::vector<int> active;
+  for (int q = 0; q < ermax; ++q)
+    if (col_first[q + 1] > col_first[q]) active.push_back(q);
+  const int nactive = static_cast<int>(active.size());
+
+#if defined(KOKKOS_ENABLE_SERIAL)
+  // by whole columns: for one thread on the host, where the matrix of
+  // the device is the matrix of the host
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && !by_pairs && corr_method() != 1) {
+    // additions by whole columns and by columns; the first are taken
+    // to be 3 times cheaper each (measured: 5)
+    double whole = 0, listed = 0;
+    for (int c = 0; c < nconf; ++c) {
+      const double bins = static_cast<double>(first_p[c + 1] - first_p[c]);
+      whole += bins * nactive;
+      listed += bins * bins;
+    }
+    const std::size_t table_bytes = static_cast<std::size_t>(nconf) * nactive * sizeof(float);
+    const bool pays = (whole <= 3.0 * listed) && table_bytes <= (std::size_t(1) << 30);
+    if (pays || corr_method() == 3) {
+      ecorr_by_whole_columns(ermax, nconf, nactive, active.data(), weight_p, first_p, bin_p, count_p, col_first.data(),
+                             col_conf.data(), col_count.data(), ecorr_p, whole_columns().table, whole_columns().factor,
+                             whole_columns().column);
+      return;
+    }
+  }
+#endif
+
   // ---- to the device
   CorrScratch& scratch = corr_scratch();
   scratch.reserve(ermax, nconf, nent);
@@ -215,18 +377,6 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
                                       ccount = scratch.col_count;
 
   const ResidentView<double**> ecorr(ecorr_p, ermax, ermax);
-
-  // ---- which way
-  bool by_pairs = (corr_method() == 2);
-  if (corr_method() == 0) by_pairs = ermod::many_thread_paths();
-  // the bins occupied in some configuration: only these rows and
-  // columns of the matrix change
-  std::vector<int> active;
-  if (by_pairs) {
-    for (int q = 0; q < ermax; ++q)
-      if (col_first[q + 1] > col_first[q]) active.push_back(q);
-  }
-  const int nactive = static_cast<int>(active.size());
   // the table of the pairs method must be of a reasonable size
   const std::size_t dense_bytes = static_cast<std::size_t>(nconf) * nactive * sizeof(int);
   if (dense_bytes > (std::size_t(1) << 30)) by_pairs = false;
