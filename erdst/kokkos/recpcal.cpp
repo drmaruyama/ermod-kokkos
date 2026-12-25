@@ -56,14 +56,21 @@ using complex_t = Kokkos::complex<real_t>;
 
 // x modulo m, in 0 .. m-1 also for negative x (Fortran's modulo)
 KOKKOS_INLINE_FUNCTION int wrap(const int x, const int m) {
-  // x is the index of a grid point minus less than the spline order:
-  // within one cell length of 0 .. m-1 in practice, where no division
-  // is needed. The division, done for every grid point a site touches,
-  // took longer than the arithmetic done with that point.
-  const int y = (x < 0) ? x + m : x;
-  if (y >= 0 && y < m) return y;
   const int r = x % m;
   return r < 0 ? r + m : r;
+}
+
+// The same for the loops of a single thread on the host. x is the
+// index of a grid point minus less than the spline order: within one
+// cell length of 0 .. m-1 in practice, where no division is needed.
+// The division, done for every grid point a site touches, took longer
+// there than the arithmetic done with that point. Not for the kernels:
+// on a GPU the kernels were slower with this form than with the
+// division.
+inline int wrap_near(const int x, const int m) {
+  const int y = (x < 0) ? x + m : x;
+  if (y >= 0 && y < m) return y;
+  return wrap(x, m);
 }
 
 // Spreading of the solute charges with many threads.
@@ -206,14 +213,14 @@ void gather_energy_narrow(const GridSize& g, const int maxdst, const int slvmax,
         const real_t chr = charge[ati0 + sid];
         for (int cg3 = 0; cg3 < splodr; ++cg3) {
           const real_t fac1 = chr * spl[cg3 + 2 * splodr];
-          const int rc3 = wrap(grd[2] - cg3, ms3);
+          const int rc3 = wrap_near(grd[2] - cg3, ms3);
           for (int cg2 = 0; cg2 < splodr; ++cg2) {
             const real_t fac2 = fac1 * spl[cg2 + splodr];
-            const int rc2 = wrap(grd[1] - cg2, ms2);
+            const int rc2 = wrap_near(grd[1] - cg2, ms2);
             const std::size_t row = static_cast<std::size_t>(ms1) * (rc2 + static_cast<std::size_t>(ms2) * rc3);
             for (int cg1 = 0; cg1 < splodr; ++cg1) {
               const real_t fac3 = fac2 * spl[cg1];
-              const int rc1 = wrap(grd[0] - cg1, ms1);
+              const int rc1 = wrap_near(grd[0] - cg1, ms1);
               const real_t* const pot = woven + (row + rc1) * width;
               for (int b = 0; b < width; ++b) pairep[b] = pairep[b] + fac3 * pot[b];
             }
@@ -264,14 +271,14 @@ inline void gather_molecule(const int splodr, const int ms1, const int ms2, cons
     const real_t chr = charge[sid];
     for (int cg3 = 0; cg3 < splodr; ++cg3) {
       const real_t fac1 = chr * spl[cg3 + 2 * splodr];
-      const int rc3 = wrap(grd[2] - cg3, ms3);
+      const int rc3 = wrap_near(grd[2] - cg3, ms3);
       for (int cg2 = 0; cg2 < splodr; ++cg2) {
         const real_t fac2 = fac1 * spl[cg2 + splodr];
-        const int rc2 = wrap(grd[1] - cg2, ms2);
+        const int rc2 = wrap_near(grd[1] - cg2, ms2);
         const std::size_t row = static_cast<std::size_t>(ms1) * (rc2 + static_cast<std::size_t>(ms2) * rc3);
         for (int cg1 = 0; cg1 < splodr; ++cg1) {
           const real_t fac3 = fac2 * spl[cg1];
-          const int rc1 = wrap(grd[0] - cg1, ms1);
+          const int rc1 = wrap_near(grd[0] - cg1, ms1);
           const real_t* const pot = woven + (row + rc1) * Width;
           for (int v = 0; v < nv; ++v) {
             lanes p;
@@ -313,7 +320,7 @@ void gather_energy_wide(const GridSize& g, const int maxdst, const int slvmax, c
     const int* const grd = grdslv + 3 * static_cast<std::size_t>(slvtag[i - 1] - 1);
     order[k] = k;
     place[k] = (numsite[i - 1] > 0)
-                   ? (static_cast<std::int64_t>(wrap(grd[2], ms3)) * ms2 + wrap(grd[1], ms2)) * ms1 + wrap(grd[0], ms1)
+                   ? (static_cast<std::int64_t>(wrap_near(grd[2], ms3)) * ms2 + wrap_near(grd[1], ms2)) * ms1 + wrap_near(grd[0], ms1)
                    : -1;
   }
   std::stable_sort(order.begin(), order.end(), [&](const int a, const int b) { return place[a] < place[b]; });
