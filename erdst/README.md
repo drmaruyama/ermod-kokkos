@@ -119,9 +119,8 @@ tests, 24 with MPI.
   give the same result, one for a single thread on the host and one
   for a device with many threads: the correlation matrix (by columns,
   or by pairs of bins), the potential grids of the solute
-  configurations (one by one, or in batches), and the histograms of
-  the energies (bins found and molecules counted on the host, or by
-  kernels). Kokkos Serial uses the
+  configurations (one by one, or in batches), and the bins of the
+  energies (found on the host, or by a kernel). Kokkos Serial uses the
   first forms and everything else the second; `ERMOD_DEVICE_PATHS`
   (0 or 1) overrides the choice, so that the forms meant for a GPU are
   run where there is none.

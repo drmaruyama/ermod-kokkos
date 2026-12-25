@@ -37,8 +37,6 @@ using R = ermod::real_t;
 
 extern "C" {
 void ermod_uvengy_clear(int slvmax, int maxdst, R* uvengy);
-void ermod_energy_counts(int numslv, int ermax, int maxdst, int slvmax, const int* species, const int* self_slot,
-                         const R* uvengy, const int* bins, int* counts, R* least, R* most, int* undecided);
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
@@ -355,46 +353,6 @@ int main(int argc, char** argv) {
         std::printf("energy_bins %-8s %-9s %5d of %5d given, %d wrong; ordinary energies: %d of %d given  %s\n",
                     soln ? "solution" : "refs", m.regular ? "regular" : "read mesh", given, slvmax * maxdst, wrong,
                     plain_given, plain, ok ? "ok" : "FAIL");
-
-        // the molecules counted on the device against going through
-        // them here: counts, the extremes of the species, and how many
-        // bins are left to the host
-        {
-          const std::vector<int> self_slot(maxdst, 5);
-          std::vector<int> counts(std::size_t(m.ermax) * maxdst, -3), undecided(maxdst, -3);
-          std::vector<R> least(std::size_t(m.numslv) * maxdst, R(7)), most = least;
-          ermod_energy_counts(m.numslv, m.ermax, maxdst, slvmax, species.data(), self_slot.data(), d_uv.data(),
-                              d_bins.data(), counts.data(), least.data(), most.data(), undecided.data());
-          int bad = 0, complete = 0;
-          for (int cnt = 0; cnt < maxdst; ++cnt) {
-            std::vector<int> want(m.ermax, 0);
-            std::vector<R> want_least(m.numslv, std::numeric_limits<R>::max()),
-                want_most(m.numslv, -std::numeric_limits<R>::max());
-            int open = 0;
-            for (int k = 0; k < slvmax; ++k) {
-              if (k == 5) continue;
-              const int iduv = bins[k + slvmax * cnt], pti = species[k];
-              if (iduv <= 0) {
-                ++open;
-                continue;
-              }
-              const R v = uv[k + slvmax * cnt];
-              ++want[iduv - 1];
-              want_least[pti - 1] = std::min(want_least[pti - 1], v);
-              want_most[pti - 1] = std::max(want_most[pti - 1], v);
-            }
-            if (open == 0) ++complete;
-            if (undecided[cnt] != open ||
-                std::memcmp(want.data(), &counts[std::size_t(m.ermax) * cnt], m.ermax * sizeof(int)) != 0 ||
-                std::memcmp(want_least.data(), &least[std::size_t(m.numslv) * cnt], m.numslv * sizeof(R)) != 0 ||
-                std::memcmp(want_most.data(), &most[std::size_t(m.numslv) * cnt], m.numslv * sizeof(R)) != 0)
-              ++bad;
-          }
-          std::printf("energy_counts %-8s %-9s %d configurations, %d with every bin known; %d differ  %s\n",
-                      soln ? "solution" : "refs", m.regular ? "regular" : "read mesh", maxdst, complete, bad,
-                      bad == 0 ? "ok" : "FAIL");
-          if (bad != 0) ++nfail;
-        }
       }
     }
     ermod::engproc_release();  // the lists of ecorr_update on the device

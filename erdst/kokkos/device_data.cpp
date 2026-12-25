@@ -21,7 +21,6 @@
 //   ermod_dev_create     makes the counterpart
 //   ermod_dev_to_device  copies the host array to it
 //   ermod_dev_to_host    copies it back to the host array
-//   ermod_dev_to_host_part  copies a part of it back
 //   ermod_dev_ptr        its address, to pass to a kernel
 //
 // With a CPU backend the counterpart is the array itself: nothing is
@@ -164,19 +163,6 @@ void ermod_dev_to_host(void* host) {
   const Block& b = find(host, offset, "array not on the device in dev_to_host");
   if (offset != 0) fail("dev_to_host needs the start of the array", host);
   copy(b, host, false);
-}
-
-// Copy a part of an array device -> host: the bytes from host on, which
-// may point anywhere inside a registered array.
-void ermod_dev_to_host_part(void* host, std::int64_t bytes) {
-  std::size_t offset = 0;
-  const Block& b = find(host, offset, "array not on the device in dev_to_host_part");
-  if (bytes < 0 || offset + static_cast<std::size_t>(bytes) > b.bytes) fail("dev_to_host_part beyond the array", host);
-  if (device_is_host || bytes == 0) return;
-  using HostBytes = Kokkos::View<char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-  using DeviceBytes = Kokkos::View<char*, ermod::MemSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
-  Kokkos::deep_copy(HostBytes(static_cast<char*>(host), static_cast<std::size_t>(bytes)),
-                    DeviceBytes(b.device + offset, static_cast<std::size_t>(bytes)));
 }
 
 // Device address that corresponds to a host address, which may point
