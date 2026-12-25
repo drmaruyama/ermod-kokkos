@@ -116,6 +116,62 @@ struct SlotOf {
   KOKKOS_INLINE_FUNCTION decltype(auto) operator()(const I... i) const { return view(i..., b); }
 };
 
+#if defined(KOKKOS_ENABLE_SERIAL) && (defined(__GNUC__) || defined(__clang__))
+#define ERMOD_RECP_SPREAD_LOOP 1
+// Spreading of the solute charges by a single thread on the host: the
+// sites one after the other, and for a site its grid points in the
+// order of the kernels, so that every grid point receives its terms in
+// the same order.
+//
+// The term is a product of four numbers, and it must be added as a
+// number of its own: where the processor has a fused multiply-add the
+// compiler would otherwise merge the last multiplication into the
+// addition, which changes the last bit of the grid (the kernels do not
+// have it merged). Hence the request to the compiler, for this
+// function alone, not to fuse. The kernel that did this before asked
+// for an atomic addition instead, which kept the product apart as well
+// but took several times as long as the addition itself.
+//
+// grid (ms1, ms2, ms3); splval (splodr, 3, site) and grdval (3, site)
+// of the stmax sites; charge from the first site of the solute on.
+#if defined(__clang__)
+void spread_one_thread(
+#else
+__attribute__((optimize("fp-contract=off"), noinline)) void spread_one_thread(
+#endif
+    const int stmax, const int splodr, const int ms1, const int ms2, const int ms3, const real_t* splval,
+    const int* grdval, const real_t* charge, real_t* grid) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  constexpr int most = 32;  // of the spline order, for the indices worked out beforehand
+  int at1[most], at2[most], at3[most];
+  for (int sid = 0; sid < stmax; ++sid) {
+    const real_t* const spl = splval + static_cast<std::size_t>(splodr) * 3 * sid;
+    const int* const grd = grdval + 3 * sid;
+    const real_t chr = charge[sid];
+    if (splodr <= most) {
+      for (int cg = 0; cg < splodr; ++cg) {
+        at1[cg] = wrap_near(grd[0] - cg, ms1);
+        at2[cg] = wrap_near(grd[1] - cg, ms2);
+        at3[cg] = wrap_near(grd[2] - cg, ms3);
+      }
+    }
+    for (int cg3 = 0; cg3 < splodr; ++cg3)
+      for (int cg2 = 0; cg2 < splodr; ++cg2) {
+        const int rc2 = (splodr <= most) ? at2[cg2] : wrap(grd[1] - cg2, ms2);
+        const int rc3 = (splodr <= most) ? at3[cg3] : wrap(grd[2] - cg3, ms3);
+        real_t* const row = grid + static_cast<std::size_t>(ms1) * (rc2 + static_cast<std::size_t>(ms2) * rc3);
+        for (int cg1 = 0; cg1 < splodr; ++cg1) {
+          const int rc1 = (splodr <= most) ? at1[cg1] : wrap(grd[0] - cg1, ms1);
+          const real_t factor = chr * spl[cg1] * spl[cg2 + splodr] * spl[cg3 + 2 * splodr];
+          row[rc1] = row[rc1] + factor;
+        }
+      }
+  }
+}
+#endif
+
 struct GridSize {
   int splodr;         // spline order
   int ms1, ms2, ms3;  // grid points along the three axes
@@ -126,6 +182,14 @@ struct GridSize {
 #else
 #define ERMOD_RECP_RESTRICT
 #endif
+
+// How a single thread spreads the charges of a solute: 0 = with the
+// loop spread_one_thread where the build has it, 1 = with the kernel.
+// For the tests.
+int& spread_method() {
+  static int method = 0;
+  return method;
+}
 
 // How the energies are gathered: 0 = as suits the execution space,
 // 1 = the kernel of gather_energy, 2 and 3 = the two ways for a single
@@ -498,8 +562,21 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst,
   Kokkos::fence("ermod::recpcal_clear_grids");
 }
 
+// Whether ermod_recpcal_solute_grid sets the grid of its slot to zero
+// itself (1) or expects it to be zero on entry (0). A single thread
+// does it itself: a grid cleared just before the charges are spread on
+// it is in the cache of the processor for that, while the grids of all
+// the slots cleared in one go are not.
+int ermod_recpcal_solute_grid_clears() {
+#if defined(ERMOD_RECP_SPREAD_LOOP)
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && spread_method() == 0) return 1;
+#endif
+  return 0;
+}
+
 // Steps 1 to 5 above for slot cnt (1-based), whose grid must be zero on
-// entry. Returns the reciprocal self-energy of the solute.
+// entry unless ermod_recpcal_solute_grid_clears() says otherwise.
+// Returns the reciprocal self-energy of the solute.
 //
 //   tagslt          solute molecule; its charges are charge(first site ...)
 //   stmax           number of sites of the solute
@@ -551,6 +628,17 @@ ermod::real_t ermod_recpcal_solute_grid(
   bool one_thread = false;
 #if defined(KOKKOS_ENABLE_SERIAL)
   one_thread = std::is_same_v<ermod::ExecSpace, Kokkos::Serial>;
+#endif
+#if defined(ERMOD_RECP_SPREAD_LOOP)
+  if (one_thread && spread_method() == 0) {
+    // (with Kokkos Serial the arrays of the device are those of the
+    // host.) The grid is set to zero here, just before it is used, and
+    // not with all the others beforehand: see
+    // ermod_recpcal_solute_grid_clears.
+    std::fill(grid_p, grid_p + ngrid, real_t(0));
+    spread_one_thread(stmax, splodr, ms1, ms2, ms3, splval_host, grdval_host,
+                      charge_p + (mol_begin_index_p[tagslt - 1] - 1), grid_p);
+  } else
 #endif
   if (one_thread) {
     // the sites one after the other
@@ -796,6 +884,10 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   // ---- 5. back to real space
   ermod_fft_batch_c2r(plans, rcp_p, grids_p);
 }
+
+// for the tests: how a single thread spreads the charges (see
+// spread_method)
+void ermod_recpcal_set_spread(int method) { spread_method() = method; }
 
 // for the tests: how the energies are gathered (see gather_method)
 void ermod_recpcal_set_gather(int method) { gather_method() = method; }

@@ -47,6 +47,7 @@ void* ermod_fft_plan_r2c(int n1, int n2, int n3);
 void* ermod_fft_plan_c2r(int n1, int n2, int n3);
 // recpcal.cpp
 void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst, ermod::real_t* cnvslt);
+int ermod_recpcal_solute_grid_clears();
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
                                 const ermod::real_t* splval_host, const int* grdval_host,
@@ -203,9 +204,11 @@ class Reciprocal {
     splval_.resize(static_cast<std::size_t>(order_) * 3 * stmax);
     grdval_.resize(static_cast<std::size_t>(3) * stmax);
 
-    ermod_recpcal_clear_grids(ms_[0], ms_[1], ms_[2], maxdst, cnvslt_.data());
+    const bool together = solute_grids_together();
+    if (together || ermod_recpcal_solute_grid_clears() == 0)
+      ermod_recpcal_clear_grids(ms_[0], ms_[1], ms_[2], maxdst, cnvslt_.data());
 
-    if (solute_grids_together()) {
+    if (together) {
       // ---- several slots at a time: as many as keep the work array
       // in reciprocal space within a quarter of a gigabyte, in blocks
       // of equal size

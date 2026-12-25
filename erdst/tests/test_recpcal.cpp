@@ -58,6 +58,7 @@ void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3, int maxdst
                                const int* slvtag, const R* charge, const R* splslv,
                                const int* grdslv, const R* cnvslt, R* uvengy);
 void ermod_recpcal_set_gather(int method);
+void ermod_recpcal_set_spread(int method);
 }
 
 namespace {
@@ -71,6 +72,9 @@ ermod::DeviceView<T*> to_device(const char* name, const std::vector<T>& v) {
 }
 
 int fmod_pos(int x, int m) { return ((x % m) + m) % m; }
+
+// the grids with the charges spread in the two ways of a single thread
+int spread_cases = 0, spread_differ = 0;
 
 }  // namespace
 
@@ -247,6 +251,27 @@ int main(int argc, char** argv) {
         Kokkos::deep_copy(ermod::FortranView<R*>(uv.data(), uv.size()), d_uv);
         auto h_cnvslt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cnvslt);
 
+        // the grids once more with the charges spread by the kernel
+        // (with Kokkos Serial the default is a plain loop): the same
+        // bits, in the grids and in the self-energies
+        {
+          ermod::DeviceView<R*> d_again("cnvslt_again", std::size_t(ngrid) * (maxdst + 1));
+          std::vector<R> self_again(maxdst);
+          ermod_recpcal_clear_grids(ms1, ms2, ms3, maxdst, d_again.data());
+          ermod_recpcal_set_spread(1);
+          for (int cnt = 1; cnt <= maxdst; ++cnt)
+            self_again[cnt - 1] = ermod_recpcal_solute_grid(
+                r2c, c2r, cnt, refs ? tagslt : sltlist[cnt - 1], stmax, splodr, ms1, ms2, ms3, nummol, numatm,
+                &splval[splodr * 3 * stmax * (cnt - 1)], &grdval[3 * stmax * (cnt - 1)], d_mbi.data(), d_charge.data(),
+                d_again.data(), d_engfac.data(), d_rcpslt.data());
+          ermod_recpcal_set_spread(0);
+          auto h_again = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_again);
+          ++spread_cases;
+          if (std::memcmp(h_again.data(), h_cnvslt.data(), std::size_t(ngrid) * maxdst * sizeof(R)) != 0 ||
+              std::memcmp(self_again.data(), self.data(), maxdst * sizeof(R)) != 0)
+            ++spread_differ;
+        }
+
         const double rtol = (sizeof(R) == 8 ? 1e-10 : 2e-4);
         double max_self = 0, diff_self = 0, max_uv = 0, diff_uv = 0;
         bool finite = true;
@@ -274,6 +299,10 @@ int main(int argc, char** argv) {
                     refs ? "refs" : "soln", ms1, ms2, ms3, max_self, diff_self, nonzero, max_uv, diff_uv,
                     spare_intact ? "intact" : "CHANGED", ok ? "ok" : "FAIL");
       }
+    std::printf("charges spread by the loop and by the kernel, %d cases: bits differ in %d  %s\n", spread_cases,
+                spread_differ, spread_differ == 0 ? "ok" : "FAIL");
+    if (spread_differ != 0) ++nfail;
+
     // ---- the ways to gather the energies (ermod_recpcal_set_gather):
     // the kernel (1), and with Kokkos Serial the two ways for a single
     // thread, for few (2) and for many slots (3); 0 is the way chosen

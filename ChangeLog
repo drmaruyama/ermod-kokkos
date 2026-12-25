@@ -44,8 +44,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     (insertions) side by side, 32 at a time with the sums kept in
     vector registers, and the solvent molecules are taken in the order
     of their place on the grid. The values are the same.
-    * Reciprocal space: no integer division for every grid point a
-    site touches.
+    * Reciprocal space, CPU (Kokkos Serial): no integer division for
+    every grid point a site touches; the charges of a solute are spread
+    by a plain loop (it was a kernel with an atomic addition per grid
+    point), and its grid is cleared just before. The values are the
+    same.
     * The self-energy and Green-function steps of the reciprocal-space
     part no longer work out three grid indices per grid point. The
     values are the same.
