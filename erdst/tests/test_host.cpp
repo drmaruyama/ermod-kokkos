@@ -37,6 +37,7 @@
 #include <bit>
 #include <cstdint>
 
+#include "erf_float.hpp"
 #include "erf_single.hpp"
 #include "accumulate.hpp"
 #include "bestfit.hpp"
@@ -151,6 +152,39 @@ int main() {
                 worst, not_nearest, count, worst_relative);
     expect(ok, "erf_single");
   }
+  // ------------------------------------------------- erf_float
+  // the error function in single precision throughout: the nearest
+  // single-precision number or the one next to it
+  {
+    double worst = 0;
+    long not_nearest = 0, count = 0, differ = 0;
+    std::vector<float> arg(16), out(16);
+    for (long q = 0; q < 4000000; ++q) {
+      const float x = static_cast<float>(4.5 * (static_cast<double>(q) + 0.37) / 4000000.0);
+      const double exact = std::erf(static_cast<double>(x));
+      const float got = ermod::erf_float(x);
+      worst = std::max(worst, std::fabs(static_cast<double>(got) - exact));
+      if (got != static_cast<float>(exact)) ++not_nearest;
+      ++count;
+      // the form for several arguments, the same bits
+      arg[static_cast<std::size_t>(q % 16)] = x;
+      if (q % 16 == 15) {
+        ermod::erf_float_padded(16, arg.data(), out.data());
+        for (std::size_t j = 0; j < 16; ++j) {
+          const float one = ermod::erf_float(arg[j]);
+          if (std::memcmp(&one, &out[j], sizeof(float)) != 0) ++differ;
+        }
+      }
+    }
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const bool ok = worst <= 1.2e-7 && not_nearest * 2 <= count && differ == 0 && ermod::erf_float(4.0f) == 1.0f &&
+                    ermod::erf_float(1.0e10f) == 1.0f && std::isnan(ermod::erf_float(nan)) &&
+                    std::fabs(ermod::erf_float(0.0f)) <= 1.0e-7f;
+    std::printf("erf_float: largest error %.3g, not the nearest number in %ld of %ld; %d at once: %ld values differ\n", worst,
+                not_nearest, count, ermod::erf_float_lanes(), differ);
+    expect(ok, "erf_float");
+  }
+
   // the form for several arguments: the same values to the last bit
   // (with the flags of this program; test_realcal does the same with
   // those of the kernels)

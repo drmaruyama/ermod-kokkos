@@ -208,6 +208,14 @@ mpirun -np 8 erdst         # eight processes
   environment variable `ERMOD_LIBM_ERF` set (to anything but `0`) the
   function of the C library is used; the run is slower and its results
   are those of earlier versions to the last digit.
+- With the environment variable `ERMOD_FAST_ERF` set (to anything but
+  `0`) that error function is worked out in single precision
+  throughout, which is a quarter of the work: the real-space part of a
+  run takes about a quarter less time. Its values are the nearest
+  single-precision number or the one next to it, so the results differ
+  from those of the default in the last digits. This choice is there
+  to be tried: use the same one for the solution and the reference
+  solvent.
 - With the environment variable `ERMOD_DEBUG` set, the terms of the
   self-energy of every insertion are printed to standard error.
 

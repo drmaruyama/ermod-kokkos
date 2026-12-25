@@ -35,6 +35,7 @@
 //   uvengy          (slvmax, number of solute configurations), updated
 
 #include "ermod_kokkos.hpp"
+#include "erf_float.hpp"
 #include "erf_single.hpp"
 #include "pair_energy.hpp"
 
@@ -296,10 +297,11 @@ struct PairLayout {
 //     function are worked out for all of them by one loop without
 //     calls or branches, which the compiler turns into vector
 //     instructions;
-//   - the error function is worked out: ermod::erf_single for all the
-//     pairs, several at once (single precision, see erf_single.hpp),
+//   - the error function is worked out: ermod::erf_single, or
+//     ermod::erf_float if asked for, for all the pairs, several at
+//     once (single precision, see erf_single.hpp and erf_float.hpp),
 //     or the function of the C library for the pairs within the cutoff
-//     of the Coulomb term, one by one (see library_erf);
+//     of the Coulomb term, one by one (see erf_choice);
 //   - the Coulomb term is finished, again for all pairs at once.
 // Every pair goes through the operations of ermod::pair_energy, so
 // with the error function of the C library the energies are the same
@@ -316,18 +318,28 @@ struct PairLayout {
 #define ERMOD_RESTRICT
 #endif
 
-// Which error function the batches use: 0 = ermod::erf_single, for
-// several pairs at once where the processor has the instructions
-// (single precision only), 1 = that of the C library, pair by pair, as
-// ermod::pair_energy does. The two differ in the last place for a few arguments in a
-// hundred. The environment variable ERMOD_LIBM_ERF (anything but 0)
-// asks for the library: the results are then those of the kernel
-// below to the last bit.
-int& library_erf() {
+// Which error function the batches use (single precision only; in
+// double precision always that of the C library):
+//   0  ermod::erf_single: worked out in double precision and rounded,
+//      for several pairs at once where the processor has the
+//      instructions. The default.
+//   1  that of the C library, pair by pair, as ermod::pair_energy
+//      uses it: the results are then those of the kernel below to the
+//      last bit. Environment variable ERMOD_LIBM_ERF (anything but 0).
+//   2  ermod::erf_float: worked out in single precision throughout,
+//      a quarter of the work of the first. Environment variable
+//      ERMOD_FAST_ERF (anything but 0).
+// The three differ in the last place of single precision: 0 is the
+// nearest number in nearly all cases, 1 for 98 arguments in a hundred,
+// 2 for three in four.
+int& erf_choice() {
   static int choice = [] {
     if (!std::is_same_v<real_t, float>) return 1;
-    const char* env = std::getenv("ERMOD_LIBM_ERF");
-    return (env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0')) ? 1 : 0;
+    const auto set = [](const char* name) {
+      const char* env = std::getenv(name);
+      return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+    };
+    return set("ERMOD_LIBM_ERF") ? 1 : set("ERMOD_FAST_ERF") ? 2 : 0;
   }();
   return choice;
 }
@@ -342,16 +354,27 @@ constexpr int fill_unit = 8;
 constexpr int fill_unit = 1;
 #endif
 
-// out[j] = ermod::erf_single(arg[j]) for j < n, the arrays holding
+// out[j] = ermod::erf_single(arg[j]), or ermod::erf_float(arg[j]) if
+// that is the choice, for j < n, the arrays holding
 // "whole" elements, n rounded up to a multiple of fill_unit:
 // several arguments at once over all of them where the processor has
 // the instructions, else one by one for those that count. Single
-// precision only (see library_erf); the second form is there for the
+// precision only (see erf_choice); the second form is there for the
 // code to compile in double precision.
 [[maybe_unused]] inline void erf_of_all(const int n, const int whole, const float* ERMOD_RESTRICT arg,
                                         float* ERMOD_RESTRICT out) {
   static_assert(fill_unit % ermod::erf_single_lanes() == 0, "the arrays are filled up to multiples of fill_unit");
-  if (ermod::erf_single_lanes() > 1) {
+  static_assert(16 % ermod::erf_float_lanes() == 0, "the arrays have room for 16 elements more");
+  if (erf_choice() == 2) {
+    // (up to 15 elements beyond "whole" are read and written: the
+    // arrays have that room, see real_space_energy_one_thread)
+    if (ermod::erf_float_lanes() > 1) {
+      ermod::erf_float_padded(whole, arg, out);
+    } else {
+      for (int j = 0; j < n; ++j) out[j] = ermod::erf_float(arg[j]);
+      for (int j = n; j < whole; ++j) out[j] = 0;
+    }
+  } else if (ermod::erf_single_lanes() > 1) {
     ermod::erf_single_padded(whole, arg, out);
   } else {
     for (int j = 0; j < n; ++j) out[j] = ermod::erf_single(arg[j]);
@@ -413,7 +436,7 @@ void site_lanes(const ermod::PairParams& p, const int n, const int whole, const 
   }
 
   const real_t upljcut = p.upljcut, lwljcut = p.lwljcut, reelcut = p.reelcut;
-  if (library_erf() != 0) {
+  if (erf_choice() == 1) {
     // that of the C library, for the pairs within the cutoff only
     for (int j = 0; j < n; ++j) cl[j] = (rst[j] >= reelcut) ? real_t(0) : std::erf(arg[j]);
     for (int j = n; j < whole; ++j) cl[j] = 0;
@@ -1077,10 +1100,11 @@ void realcal_release() { spheres() = Spheres(); }
 extern "C" {
 
 // For the tests: the error function of the batches of a single thread,
-// 1 = that of the C library, 0 = ermod::erf_single (see library_erf).
-void ermod_realcal_set_library_erf(int choice) {
+// 0 = ermod::erf_single, 1 = that of the C library, 2 =
+// ermod::erf_float (see erf_choice).
+void ermod_realcal_set_erf(int choice) {
 #if defined(KOKKOS_ENABLE_SERIAL)
-  if (std::is_same_v<ermod::real_t, float>) library_erf() = choice;
+  if (std::is_same_v<ermod::real_t, float>) erf_choice() = choice;
 #else
   (void)choice;
 #endif

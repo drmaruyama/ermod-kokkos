@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "erf_float.hpp"
 #include "erf_single.hpp"
 #include "pair_energy.hpp"
 
@@ -37,7 +38,7 @@ using R = ermod::real_t;
 
 extern "C" {
 void ermod_realcal_set_pretest(int mode);
-void ermod_realcal_set_library_erf(int choice);
+void ermod_realcal_set_erf(int choice);
 void ermod_realcal_set_pick(int method);
 std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
@@ -178,7 +179,7 @@ int main(int argc, char** argv) {
   // function everywhere: that of the C library. The faster one of the
   // batches of a single thread (ermod::erf_single) is compared with it
   // within a tolerance.
-  ermod_realcal_set_library_erf(1);
+  ermod_realcal_set_erf(1);
   {
     std::mt19937 rng(12345);
     std::uniform_real_distribution<double> U(0, 1);
@@ -332,18 +333,21 @@ int main(int argc, char** argv) {
           // second, with the other error function of the batches of a
           // single thread: the same within the last places; third,
           // with the molecules and sites within reach picked one by
-          // one and not several at a time (where the build has that): not
-          // a single bit either
+          // one and not several at a time (where the build has that):
+          // not a single bit either; fourth, with the error function
+          // in single precision: within the last places again
           bool same_bits = true;
-          for (int variant = 0; variant < 3; ++variant) {
+          for (int variant = 0; variant < 4; ++variant) {
           std::vector<R> uv_all(slvmax * ncol, R(0.25));
           auto d_uv_all = to_device("uvengy_all", uv_all);
           if (variant == 0)
             ermod_realcal_set_pretest(0);
           else if (variant == 1)
-            ermod_realcal_set_library_erf(0);
-          else
+            ermod_realcal_set_erf(0);
+          else if (variant == 2)
             ermod_realcal_set_pick(1);
+          else
+            ermod_realcal_set_erf(2);
           switch (kernel) {
             case SOLN:
               ermod_realcal_soln(&p, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
@@ -363,10 +367,10 @@ int main(int argc, char** argv) {
               break;
           }
           ermod_realcal_set_pretest(1);
-          ermod_realcal_set_library_erf(1);
+          ermod_realcal_set_erf(1);
           ermod_realcal_set_pick(0);
           Kokkos::deep_copy(ermod::FortranView<R*>(uv_all.data(), uv_all.size()), d_uv_all);
-          if (variant != 1) {
+          if (variant == 0 || variant == 2) {
             same_bits = same_bits && (std::memcmp(uv.data(), uv_all.data(), uv.size() * sizeof(R)) == 0);
           } else {
             for (std::size_t q = 0; q < uv.size(); ++q)
@@ -559,6 +563,28 @@ int main(int argc, char** argv) {
     }
     const bool ok = (differ == 0);
     std::printf("erf_single, %d at once: %ld of %ld values differ from one at a time  %s\n", ermod::erf_single_lanes(),
+                differ, count, ok ? "ok" : "FAIL");
+    if (!ok) ++nfail;
+  }
+  // The same for the error function in single precision.
+  {
+    std::vector<float> arg, out;
+    long differ = 0, count = 0;
+    for (int length = 1; length <= 3000; length += 53) {
+      const std::size_t room = (static_cast<std::size_t>(length) + 15) / 16 * 16;
+      arg.assign(room, 0.5f);
+      out.assign(room, 0.0f);
+      for (int j = 0; j < length; ++j)
+        arg[static_cast<std::size_t>(j)] = static_cast<float>(4.5 * (static_cast<double>(count + j) + 0.61) / 90000.0);
+      ermod::erf_float_padded(length, arg.data(), out.data());
+      for (int j = 0; j < length; ++j) {
+        const float one = ermod::erf_float(arg[static_cast<std::size_t>(j)]);
+        if (std::memcmp(&one, &out[static_cast<std::size_t>(j)], sizeof(float)) != 0) ++differ;
+      }
+      count += length;
+    }
+    const bool ok = (differ == 0);
+    std::printf("erf_float, %d at once: %ld of %ld values differ from one at a time  %s\n", ermod::erf_float_lanes(),
                 differ, count, ok ? "ok" : "FAIL");
     if (!ok) ++nfail;
   }

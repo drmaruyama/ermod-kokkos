@@ -36,6 +36,9 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     as before, for results identical to those of earlier versions.
     Where the compiler may use AVX-512 or AVX2, it is worked out for 8
     or 4 pairs at once, with the same values.
+    Environment variable ERMOD_FAST_ERF: the error function worked out
+    in single precision throughout (the nearest number or the one next
+    to it), faster; the results differ in the last digits.
     * CPU (Kokkos Serial): the reciprocal-space energies with the
     solvent molecules are worked out for several solute configurations
     (insertions) side by side, 32 at a time with the sums kept in
