@@ -38,13 +38,20 @@
 #include "erf_single.hpp"
 #include "pair_energy.hpp"
 
-// The sites of the solute within reach of a solvent molecule can be
-// picked 16 at a time with AVX-512 (pick_sites_lanes below). Not where
-// the source goes through the CUDA compiler: the kernels of a device
-// do not use it.
-#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__INTEL_COMPILER) && \
-    !defined(__NVCOMPILER) && !defined(__PGI) && !defined(__CUDACC__) && !defined(ERMOD_NO_PICK_LANES)
+// The solvent molecules and the sites of the solute within reach of
+// each other can be picked 16 at a time with AVX-512 and 8 at a time
+// with AVX2 (near_molecules_lanes and pick_sites_lanes below). Not
+// where the source goes through the CUDA compiler: the kernels of a
+// device do not use them.
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER) && \
+    !defined(__PGI) && !defined(__CUDACC__) && !defined(ERMOD_NO_PICK_LANES)
+#if defined(__AVX512F__)
 #define ERMOD_PICK_LANES 16
+#elif defined(__AVX2__)
+#define ERMOD_PICK_LANES 8
+#endif
+#endif
+#if defined(ERMOD_PICK_LANES)
 #include <immintrin.h>
 #endif
 
@@ -447,14 +454,87 @@ int& pick_method() {
 }
 
 #if defined(ERMOD_PICK_LANES)
-// The sites of the solute within reach of a solvent molecule, 16 at a
-// time (AVX-512, single precision): the test of the loops in
+// What near_molecules_lanes and pick_sites_lanes need of the vector
+// instructions, for 16 single-precision numbers at a time (AVX-512)
+// or 8 (AVX2). A mask is an unsigned number with one bit per element.
+// The arithmetic itself is written with the operators of the vector
+// types.
+namespace lanes {
+constexpr int width = ERMOD_PICK_LANES;
+#if ERMOD_PICK_LANES == 16
+typedef __m512 reals;
+inline reals all(const float x) { return _mm512_set1_ps(x); }
+inline reals load(const float* p) { return _mm512_loadu_ps(p); }
+inline reals abs(const reals x) { return _mm512_abs_ps(x); }
+// the smaller; y where they are equal or not numbers
+inline reals smaller(const reals x, const reals y) { return _mm512_min_ps(x, y); }
+inline reals nearest_whole(const reals x) {
+  return _mm512_roundscale_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+}
+inline unsigned greater(const reals x, const reals y) { return _mm512_cmp_ps_mask(x, y, _CMP_GT_OQ); }
+inline unsigned not_greater(const reals x, const reals y) { return _mm512_cmp_ps_mask(x, y, _CMP_NGT_UQ); }
+// the elements of x chosen by the mask, one after the other from dst
+// on (16 elements are written)
+inline void write_chosen(float* dst, const unsigned mask, const reals x) {
+  _mm512_storeu_ps(dst, _mm512_maskz_compress_ps(static_cast<__mmask16>(mask), x));
+}
+// the same of the numbers first, first + 1, ...
+inline void write_chosen_numbers(int* dst, const unsigned mask, const int first) {
+  const __m512i numbers =
+      _mm512_add_epi32(_mm512_set1_epi32(first), _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+  _mm512_storeu_si512(dst, _mm512_maskz_compress_epi32(static_cast<__mmask16>(mask), numbers));
+}
+#else
+typedef __m256 reals;
+inline reals all(const float x) { return _mm256_set1_ps(x); }
+inline reals load(const float* p) { return _mm256_loadu_ps(p); }
+inline reals abs(const reals x) { return _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x); }
+inline reals smaller(const reals x, const reals y) { return _mm256_min_ps(x, y); }
+inline reals nearest_whole(const reals x) {
+  return _mm256_round_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+}
+inline unsigned greater(const reals x, const reals y) {
+  return static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(x, y, _CMP_GT_OQ)));
+}
+inline unsigned not_greater(const reals x, const reals y) {
+  return static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(x, y, _CMP_NGT_UQ)));
+}
+// AVX2 has no instruction that moves the chosen elements to the front:
+// a table gives, for each of the 256 masks, where they are
+struct Fronts {
+  alignas(32) std::int32_t from[256][8];
+};
+constexpr Fronts fronts_table() {
+  Fronts t{};
+  for (int mask = 0; mask < 256; ++mask) {
+    int n = 0;
+    for (int j = 0; j < 8; ++j)
+      if ((mask >> j) & 1) t.from[mask][n++] = j;
+    for (; n < 8; ++n) t.from[mask][n] = 0;
+  }
+  return t;
+}
+inline constexpr Fronts fronts = fronts_table();
+inline void write_chosen(float* dst, const unsigned mask, const reals x) {
+  const __m256i from = _mm256_load_si256(reinterpret_cast<const __m256i*>(fronts.from[mask]));
+  _mm256_storeu_ps(dst, _mm256_permutevar8x32_ps(x, from));
+}
+inline void write_chosen_numbers(int* dst, const unsigned mask, const int first) {
+  const __m256i from = _mm256_load_si256(reinterpret_cast<const __m256i*>(fronts.from[mask]));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_add_epi32(_mm256_set1_epi32(first), from));
+}
+#endif
+// the mask of the first "left" elements (all of them if left >= width)
+inline unsigned first_elements(const int left) { return (left >= width) ? ((1u << width) - 1u) : ((1u << left) - 1u); }
+}  // namespace lanes
+
+// The sites of the solute within reach of a solvent molecule, several
+// at a time (single precision): the test of the loops in
 // real_space_energy_one_thread, and for the sites that pass it their
 // numbers, coordinates and charges written one after the other, in
 // order, into picked, cx, cy, cz and cq, which is what those loops and
-// the copies after them produce. The instruction that moves the
-// elements chosen by a mask to the front of a register does both the
-// list and the copies.
+// the copies after them produce. Moving the elements chosen by a mask
+// to the front of a register does both the list and the copies.
 //
 // sx, sy, sz, sq: the sites of the solute, readable up to ismax
 // rounded up to a multiple of 16. (c1, c2, c3): the centre of the
@@ -476,49 +556,44 @@ inline int pick_sites_lanes(const bool periodic, const int ismax, const float* E
                             const float* l, const float* f, const float limit2, int* ERMOD_RESTRICT picked,
                             float* ERMOD_RESTRICT cx, float* ERMOD_RESTRICT cy, float* ERMOD_RESTRICT cz,
                             float* ERMOD_RESTRICT cq) {
-  const __m512 vc1 = _mm512_set1_ps(c1), vc2 = _mm512_set1_ps(c2), vc3 = _mm512_set1_ps(c3);
-  const __m512 vl1 = _mm512_set1_ps(l[0]), vl2 = _mm512_set1_ps(l[1]), vl3 = _mm512_set1_ps(l[2]);
-  const __m512 vf1 = _mm512_set1_ps(f[0]), vf2 = _mm512_set1_ps(f[1]), vf3 = _mm512_set1_ps(f[2]);
-  const __m512 vlimit = _mm512_set1_ps(limit2);
-  __m512i number = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-  const __m512i sixteen = _mm512_set1_epi32(16);
+  const lanes::reals vc1 = lanes::all(c1), vc2 = lanes::all(c2), vc3 = lanes::all(c3);
+  const lanes::reals vl1 = lanes::all(l[0]), vl2 = lanes::all(l[1]), vl3 = lanes::all(l[2]);
+  const lanes::reals vf1 = lanes::all(f[0]), vf2 = lanes::all(f[1]), vf3 = lanes::all(f[2]);
+  const lanes::reals vlimit = lanes::all(limit2);
   int n = 0;
   unsigned odd = 0;
-  for (int is = 0; is < ismax; is += 16) {
-    const int left = ismax - is;
-    const __mmask16 valid = (left >= 16) ? static_cast<__mmask16>(0xFFFF) : static_cast<__mmask16>((1u << left) - 1u);
-    const __m512 x = _mm512_loadu_ps(sx + is), y = _mm512_loadu_ps(sy + is), z = _mm512_loadu_ps(sz + is);
-    __m512 t1 = x - vc1, t2 = y - vc2, t3 = z - vc3;
+  for (int is = 0; is < ismax; is += lanes::width) {
+    const unsigned valid = lanes::first_elements(ismax - is);
+    const lanes::reals x = lanes::load(sx + is), y = lanes::load(sy + is), z = lanes::load(sz + is);
+    lanes::reals t1 = x - vc1, t2 = y - vc2, t3 = z - vc3;
     if (periodic) {
-      t1 = _mm512_abs_ps(t1);
-      t2 = _mm512_abs_ps(t2);
-      t3 = _mm512_abs_ps(t3);
-      odd |= static_cast<unsigned>(_mm512_mask_cmp_ps_mask(valid, t1, vf1, _CMP_GT_OQ)) |
-             static_cast<unsigned>(_mm512_mask_cmp_ps_mask(valid, t2, vf2, _CMP_GT_OQ)) |
-             static_cast<unsigned>(_mm512_mask_cmp_ps_mask(valid, t3, vf3, _CMP_GT_OQ));
+      t1 = lanes::abs(t1);
+      t2 = lanes::abs(t2);
+      t3 = lanes::abs(t3);
+      odd |= valid & (lanes::greater(t1, vf1) | lanes::greater(t2, vf2) | lanes::greater(t3, vf3));
       // the nearer of the image in the cell and the next one
-      t1 = _mm512_min_ps(_mm512_abs_ps(vl1 - t1), t1);
-      t2 = _mm512_min_ps(_mm512_abs_ps(vl2 - t2), t2);
-      t3 = _mm512_min_ps(_mm512_abs_ps(vl3 - t3), t3);
+      t1 = lanes::smaller(lanes::abs(vl1 - t1), t1);
+      t2 = lanes::smaller(lanes::abs(vl2 - t2), t2);
+      t3 = lanes::smaller(lanes::abs(vl3 - t3), t3);
     }
-    const __m512 dist2 = t1 * t1 + t2 * t2 + t3 * t3;
+    const lanes::reals dist2 = t1 * t1 + t2 * t2 + t3 * t3;
     // within reach: not (dist2 > limit2), as in the loops
-    const __mmask16 near = _mm512_mask_cmp_ps_mask(valid, dist2, vlimit, _CMP_NGT_UQ);
+    const unsigned near = valid & lanes::not_greater(dist2, vlimit);
     if (near != 0) {
-      _mm512_storeu_si512(picked + n, _mm512_maskz_compress_epi32(near, number));
-      _mm512_storeu_ps(cx + n, _mm512_maskz_compress_ps(near, x));
-      _mm512_storeu_ps(cy + n, _mm512_maskz_compress_ps(near, y));
-      _mm512_storeu_ps(cz + n, _mm512_maskz_compress_ps(near, z));
-      _mm512_storeu_ps(cq + n, _mm512_maskz_compress_ps(near, _mm512_loadu_ps(sq + is)));
-      n += __builtin_popcount(static_cast<unsigned>(near));
+      lanes::write_chosen_numbers(picked + n, near, is);
+      lanes::write_chosen(cx + n, near, x);
+      lanes::write_chosen(cy + n, near, y);
+      lanes::write_chosen(cz + n, near, z);
+      lanes::write_chosen(cq + n, near, lanes::load(sq + is));
+      n += __builtin_popcount(near);
     }
-    number = _mm512_add_epi32(number, sixteen);
   }
   return (odd != 0) ? -1 : n;
 }
+
 // The solvent molecules that may be within reach of a solute
-// configuration, 16 at a time: the test of the two molecules as a
-// whole, for all the solvent molecules, with the numbers k of those
+// configuration, several at a time: the test of the two molecules as
+// a whole, for all the solvent molecules, with the numbers k of those
 // that pass it written into "passed", in order. wx, wy, wz, wr: the
 // spheres of the solvent molecules, readable up to slvmax rounded up
 // to a multiple of 16; (c1, c2, c3) and reach_slt: the centre of the
@@ -534,34 +609,29 @@ inline int near_molecules_lanes(const bool periodic, const int slvmax, const flo
                                 const float* ERMOD_RESTRICT wr, const float c1, const float c2, const float c3,
                                 const float reach_slt, const float* l, const float* invl,
                                 int* ERMOD_RESTRICT passed) {
-  const __m512 vc1 = _mm512_set1_ps(c1), vc2 = _mm512_set1_ps(c2), vc3 = _mm512_set1_ps(c3);
-  const __m512 vl1 = _mm512_set1_ps(l[0]), vl2 = _mm512_set1_ps(l[1]), vl3 = _mm512_set1_ps(l[2]);
-  const __m512 vi1 = _mm512_set1_ps(invl[0]), vi2 = _mm512_set1_ps(invl[1]), vi3 = _mm512_set1_ps(invl[2]);
-  const __m512 vreach = _mm512_set1_ps(reach_slt), margin = _mm512_set1_ps(1.001f);
-  __m512i number = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-  const __m512i sixteen = _mm512_set1_epi32(16);
-  const int nearest = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  const lanes::reals vc1 = lanes::all(c1), vc2 = lanes::all(c2), vc3 = lanes::all(c3);
+  const lanes::reals vl1 = lanes::all(l[0]), vl2 = lanes::all(l[1]), vl3 = lanes::all(l[2]);
+  const lanes::reals vi1 = lanes::all(invl[0]), vi2 = lanes::all(invl[1]), vi3 = lanes::all(invl[2]);
+  const lanes::reals vreach = lanes::all(reach_slt), margin = lanes::all(1.001f);
   int n = 0;
-  for (int k = 0; k < slvmax; k += 16) {
-    const int left = slvmax - k;
-    const __mmask16 valid = (left >= 16) ? static_cast<__mmask16>(0xFFFF) : static_cast<__mmask16>((1u << left) - 1u);
-    __m512 t1 = vc1 - _mm512_loadu_ps(wx + k), t2 = vc2 - _mm512_loadu_ps(wy + k), t3 = vc3 - _mm512_loadu_ps(wz + k);
+  for (int k = 0; k < slvmax; k += lanes::width) {
+    const unsigned valid = lanes::first_elements(slvmax - k);
+    lanes::reals t1 = vc1 - lanes::load(wx + k), t2 = vc2 - lanes::load(wy + k), t3 = vc3 - lanes::load(wz + k);
     if (periodic) {
-      t1 = t1 - vl1 * _mm512_roundscale_ps(t1 * vi1, nearest);
-      t2 = t2 - vl2 * _mm512_roundscale_ps(t2 * vi2, nearest);
-      t3 = t3 - vl3 * _mm512_roundscale_ps(t3 * vi3, nearest);
+      t1 = t1 - vl1 * lanes::nearest_whole(t1 * vi1);
+      t2 = t2 - vl2 * lanes::nearest_whole(t2 * vi2);
+      t3 = t3 - vl3 * lanes::nearest_whole(t3 * vi3);
     }
-    const __m512 dist2 = t1 * t1 + t2 * t2 + t3 * t3;
-    const __m512 limit = (vreach + _mm512_loadu_ps(wr + k)) * margin;
-    const __mmask16 near = _mm512_mask_cmp_ps_mask(valid, dist2, limit * limit, _CMP_NGT_UQ);
-    _mm512_storeu_si512(passed + n, _mm512_maskz_compress_epi32(near, number));
-    n += __builtin_popcount(static_cast<unsigned>(near));
-    number = _mm512_add_epi32(number, sixteen);
+    const lanes::reals dist2 = t1 * t1 + t2 * t2 + t3 * t3;
+    const lanes::reals limit = (vreach + lanes::load(wr + k)) * margin;
+    const unsigned near = valid & lanes::not_greater(dist2, limit * limit);
+    lanes::write_chosen_numbers(passed + n, near, k);
+    n += __builtin_popcount(near);
   }
   return n;
 }
 
-// for the code to compile in double precision, where this is not used
+// for the code to compile in double precision, where these are not used
 [[maybe_unused]] inline int pick_sites_lanes(bool, int, const double*, const double*, const double*,
                                              const double*, double, double, double, const double*, const double*,
                                              double, int*, double*, double*, double*, double*) {

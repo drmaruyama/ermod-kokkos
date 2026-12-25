@@ -24,7 +24,8 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     instructions (AVX2 or AVX-512 where Kokkos is built for them, see
     Kokkos_ARCH_NATIVE in README.md).
     With AVX-512 the solvent molecules and the sites of the solute
-    within reach are picked 16 at a time. The values are the same.
+    within reach are picked 16 at a time, with AVX2 8 at a time. The
+    values are the same.
     * CPU (Kokkos Serial, single precision): the error function of the
     Coulomb term in real space is worked out by erdst itself
     (polynomials in double precision, rounded; the nearest

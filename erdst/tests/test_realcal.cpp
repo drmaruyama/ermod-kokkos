@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
           // second, with the other error function of the batches of a
           // single thread: the same within the last places; third,
           // with the molecules and sites within reach picked one by
-          // one and not 16 at a time (where the build has that): not
+          // one and not several at a time (where the build has that): not
           // a single bit either
           bool same_bits = true;
           for (int variant = 0; variant < 3; ++variant) {
@@ -401,7 +401,7 @@ int main(int argc, char** argv) {
     for (int trial = 0; trial < 12; ++trial)
       for (int geom = 0; geom < 3; ++geom) {
         // (a solute of more than 32 sites in every fourth trial, for the
-        // picking of the sites 16 at a time)
+        // picking of the sites several at a time)
         const int nsolv = 300, nins = 5, ismax = (trial % 4 == 3) ? 41 : 9;
         System b;
         b.ismax = ismax;
