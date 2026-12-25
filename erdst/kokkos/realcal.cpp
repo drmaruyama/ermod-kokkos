@@ -39,7 +39,10 @@
 
 #include <cstdint>
 #include <limits>
+#include <cmath>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 namespace {
 
@@ -261,6 +264,205 @@ struct PairLayout {
   int cnt_begin, cnt_end;
 };
 
+#if defined(KOKKOS_ENABLE_SERIAL)
+// ---------------------------------------------------------------------
+// The pair energies for a single thread on the host (Kokkos Serial)
+//
+// ermod::pair_energy works out one pair after the other, and a
+// compiler cannot do several of them at once because of the call of
+// the error function in the middle. Here the pairs of a solvent
+// molecule with the sites of the solute are collected first, and then
+//   - distance, Lennard-Jones term and the argument of the error
+//     function are worked out for all of them by one loop without
+//     calls or branches, which the compiler turns into vector
+//     instructions;
+//   - the error function is called for the pairs within the cutoff of
+//     the Coulomb term, one by one, the same function as before;
+//   - the Coulomb term is finished, again for all pairs at once.
+// Every pair goes through the operations of ermod::pair_energy, so the
+// energies are the same to the last bit; they are then added in the
+// order of the kernel below. A pair in the switching range of the
+// Lennard-Jones term is handed to ermod::pair_energy itself.
+//
+// For the potential-switch forms of the Lennard-Jones term and a
+// rectangular cell (or none); otherwise the kernel does the work.
+
+#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#define ERMOD_RESTRICT __restrict
+#else
+#define ERMOD_RESTRICT
+#endif
+
+constexpr int pair_batch_max = 384;
+
+// lj and cl of n pairs; x1, x2, x3 are the differences of the
+// coordinates as they are given to ermod::pair_energy. rst and arg are
+// work space.
+void pair_energy_batch(const ermod::PairParams& p, const int n, const real_t* ERMOD_RESTRICT x1,
+                       const real_t* ERMOD_RESTRICT x2, const real_t* ERMOD_RESTRICT x3,
+                       const real_t* ERMOD_RESTRICT eps, const real_t* ERMOD_RESTRICT sg2,
+                       const real_t* ERMOD_RESTRICT qq, real_t* ERMOD_RESTRICT lj, real_t* ERMOD_RESTRICT cl,
+                       real_t* ERMOD_RESTRICT rst, real_t* ERMOD_RESTRICT arg) {
+  const real_t one = 1, four = 4;
+  const real_t screen = p.screen;
+  if (p.periodic != 0) {
+    const real_t h1 = p.half_cell[0], h2 = p.half_cell[1], h3 = p.half_cell[2];
+    for (int j = 0; j < n; ++j) {
+      const real_t a1 = h1 - std::fabs(h1 - std::fabs(x1[j]));
+      const real_t a2 = h2 - std::fabs(h2 - std::fabs(x2[j]));
+      const real_t a3 = h3 - std::fabs(h3 - std::fabs(x3[j]));
+      const real_t dis2 = a1 * a1 + a2 * a2 + a3 * a3;
+      const real_t r = std::sqrt(dis2);
+      const real_t invr2 = sg2[j] / dis2;
+      const real_t invr6 = invr2 * invr2 * invr2;
+      lj[j] = four * eps[j] * invr6 * (invr6 - one);
+      rst[j] = r;
+      arg[j] = screen * r;
+    }
+  } else {
+    for (int j = 0; j < n; ++j) {
+      const real_t a1 = x1[j], a2 = x2[j], a3 = x3[j];
+      const real_t dis2 = a1 * a1 + a2 * a2 + a3 * a3;
+      const real_t r = std::sqrt(dis2);
+      const real_t invr2 = sg2[j] / dis2;
+      const real_t invr6 = invr2 * invr2 * invr2;
+      lj[j] = four * eps[j] * invr6 * (invr6 - one);
+      rst[j] = r;
+      arg[j] = screen * r;
+    }
+  }
+
+  // which pairs need the error function, and which the switching of
+  // the Lennard-Jones term
+  int inside[pair_batch_max], ninside = 0, shell[pair_batch_max], nshell = 0;
+  const real_t upljcut = p.upljcut, lwljcut = p.lwljcut, reelcut = p.reelcut;
+  for (int j = 0; j < n; ++j) {
+    const real_t r = rst[j];
+    inside[ninside] = j;
+    ninside += (r >= reelcut) ? 0 : 1;
+    shell[nshell] = j;
+    nshell += (!(r > upljcut) && r > lwljcut) ? 1 : 0;
+  }
+  for (int j = 0; j < n; ++j) cl[j] = 0;  // in the place of erf where it is not needed
+  for (int m = 0; m < ninside; ++m) cl[inside[m]] = std::erf(arg[inside[m]]);
+  for (int j = 0; j < n; ++j) {
+    const real_t r = rst[j];
+    const real_t c = qq[j] * (one - cl[j]) / r;
+    cl[j] = (r >= reelcut) ? real_t(0) : c;
+    lj[j] = (r > upljcut) ? real_t(0) : lj[j];
+  }
+  for (int m = 0; m < nshell; ++m) {
+    const int j = shell[m];
+    lj[j] = ermod::pair_energy(p, x1[j], x2[j], x3[j], eps[j], sg2[j], qq[j]).lj;
+  }
+}
+
+// The work of the kernel below, pair of molecules by pair of
+// molecules, with the pairs of sites in batches. sphere_slt (4, ncnt)
+// and sphere_slv (4, slvmax) are the spheres of the molecules.
+bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& layout, const SystemSize& size,
+                                  const int slvmax, const int ismax, const int* mol_begin_index,
+                                  const int* numsite, const int* ljtype, const real_t* charge,
+                                  const real_t* sitepos, const real_t* ljene_mat, const real_t* ljlensq_mat,
+                                  const real_t* sphere_slt, const real_t* sphere_slv, const real_t reach,
+                                  real_t* uvengy) {
+  if (p.ljswitch != ermod::LJSWT_POT_CHM && p.ljswitch != ermod::LJSWT_POT_GMX) return false;
+  if (p.periodic != 0 && p.is_cuboid == 0) return false;
+  const bool use_tagpt = (layout.tagpt != nullptr);
+  const int ntype = size.ljtype_max;
+  const std::size_t nslv = static_cast<std::size_t>(slvmax);
+
+  real_t x1[pair_batch_max], x2[pair_batch_max], x3[pair_batch_max], eps[pair_batch_max], sg2[pair_batch_max],
+      qq[pair_batch_max], lj[pair_batch_max], cl[pair_batch_max], rst[pair_batch_max], arg[pair_batch_max];
+
+  for (int cnt = layout.cnt_begin; cnt < layout.cnt_end; ++cnt) {
+    const int c = cnt - layout.cnt_begin;
+    const int tagslt = (layout.sltlist != nullptr) ? layout.sltlist[cnt] : layout.tagslt;
+    const int ati0 = mol_begin_index[tagslt - 1] - 1;
+    const int pos0 = layout.shifted_solute ? ati0 + cnt * ismax : ati0;
+    const real_t* const cs = sphere_slt + 4 * static_cast<std::size_t>(c);
+    real_t* const uvcol = uvengy + nslv * cnt;
+
+    for (int k = 0; k < slvmax; ++k) {
+      const int i = use_tagpt ? layout.tagpt[k] : k + 1;
+      if (use_tagpt && i == tagslt) continue;
+      const int atj0 = mol_begin_index[i - 1] - 1;
+      const int jsmax = numsite[i - 1];
+      const real_t* const ck = sphere_slv + 4 * static_cast<std::size_t>(k);
+
+      // the two molecules as a whole
+      if (ismax > 0 && jsmax > 0) {
+        const real_t dist2 = shortest_image_bound2(p, cs[0] - ck[0], cs[1] - ck[1], cs[2] - ck[2]);
+        const real_t limit = (cs[3] + ck[3] + reach) * real_t(1.001);
+        if (dist2 > limit * limit) {
+          uvcol[k] = uvcol[k] + real_t(0);
+          continue;
+        }
+      }
+      const bool site_test = (jsmax > 0);
+      const real_t site_limit = (ck[3] + reach) * real_t(1.001);
+      const real_t site_limit2 = site_limit * site_limit;
+      const bool batches = (jsmax > 0 && jsmax <= pair_batch_max);
+
+      real_t uv = uvcol[k];
+      int npair = 0;
+      // the pairs collected so far: their energies, added site by site
+      auto flush = [&]() {
+        if (npair == 0) return;
+        pair_energy_batch(p, npair, x1, x2, x3, eps, sg2, qq, lj, cl, rst, arg);
+        for (int at = 0; at < npair; at += jsmax) {
+          real_t pairep = 0;
+          for (int js = 0; js < jsmax; ++js) pairep = pairep + lj[at + js] + cl[at + js];
+          uv = uv + pairep;
+        }
+        npair = 0;
+      };
+      for (int is = 0; is < ismax; ++is) {
+        const int ati = ati0 + is;
+        const real_t* const xs = sitepos + 3 * static_cast<std::size_t>(pos0 + is);
+        const real_t xi = xs[0], yi = xs[1], zi = xs[2];
+        if (site_test && shortest_image_bound2_quick(p, xi - ck[0], yi - ck[1], zi - ck[2]) > site_limit2) {
+          uv = uv + real_t(0);  // where among the other sites the zero is added makes no difference
+          continue;
+        }
+        const int ti = ljtype[ati] - 1;
+        const real_t qi = charge[ati];
+        if (!batches) {
+          real_t pairep = 0;
+          for (int js = 0; js < jsmax; ++js) {
+            const int atj = atj0 + js;
+            const int tj = ljtype[atj] - 1;
+            const real_t* const xj = sitepos + 3 * static_cast<std::size_t>(atj);
+            const ermod::PairEnergy e =
+                ermod::pair_energy(p, xi - xj[0], yi - xj[1], zi - xj[2], ljene_mat[ti + ntype * tj],
+                                   ljlensq_mat[ti + ntype * tj], qi * charge[atj]);
+            pairep = pairep + e.lj + e.cl;
+          }
+          uv = uv + pairep;
+          continue;
+        }
+        if (npair + jsmax > pair_batch_max) flush();
+        for (int js = 0; js < jsmax; ++js) {
+          const int atj = atj0 + js;
+          const int tj = ljtype[atj] - 1;
+          const real_t* const xj = sitepos + 3 * static_cast<std::size_t>(atj);
+          x1[npair] = xi - xj[0];
+          x2[npair] = yi - xj[1];
+          x3[npair] = zi - xj[2];
+          eps[npair] = ljene_mat[ti + ntype * tj];
+          sg2[npair] = ljlensq_mat[ti + ntype * tj];
+          qq[npair] = qi * charge[atj];
+          ++npair;
+        }
+      }
+      flush();
+      uvcol[k] = uv;
+    }
+  }
+  return true;
+}
+#endif
+
 void real_space_energy(const char* label, const ermod::PairParams& params,
                        const PairLayout& layout, const SystemSize& size,
                        const int slvmax, const int ismax,
@@ -329,11 +531,21 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
         });
   }
 
+  // ---- a single thread on the host: the pairs of sites in batches
+  bool done = false;
+#if defined(KOKKOS_ENABLE_SERIAL)
+  if (pretest && std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && !ermod::many_thread_paths())
+    done = real_space_energy_one_thread(p, layout, size, slvmax, ismax, mol_begin_index_p, numsite_p, ljtype_p,
+                                        charge_p, sitepos_p, ljene_mat_p, ljlensq_mat_p, sph.solute.data(),
+                                        sph.solvent.data(), reach, uvengy_p);
+#endif
+
   // One thread per (solute configuration, solvent molecule). The site
   // loops run inside the thread, so each uvengy element has a single
   // writer: no atomic update is needed and the result does not depend
   // on how the threads are scheduled.
-  Kokkos::parallel_for(
+  if (!done)
+    Kokkos::parallel_for(
       label, Kokkos::RangePolicy<ermod::ExecSpace>(0, ncnt * slvmax),
       KOKKOS_LAMBDA(const int idx) {
         const int c = idx / slvmax;
