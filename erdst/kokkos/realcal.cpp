@@ -61,6 +61,12 @@ using ermod::ResidentView;
 //   images, exceeds the two radii plus the longest cutoff, no pair of
 //   sites can be within a cutoff.
 //
+// For a solvent molecule that passes, the same is asked of every site
+// of the solute: if its shortest distance to the centre of the solvent
+// molecule exceeds that molecule's radius plus the longest cutoff, the
+// site is passed over. With a solute of hundreds of sites this is most
+// of them.
+//
 // The test only ever errs on the side of doing the pair loops: the
 // distance the pair energy works with is the length of some image of
 // the pair, hence not below the shortest one, and that is not below
@@ -159,6 +165,30 @@ KOKKOS_INLINE_FUNCTION real_t shortest_image_bound2(const ermod::PairParams& p, 
     }
   }
   return best;
+}
+
+// The same bound, made for the many calls of the test of single sites:
+// in a rectangular cell, as long as the vector is not longer than one
+// and a half cell lengths along an axis (it never is when the sites
+// lie in the cell), its nearest image is found without rounding.
+KOKKOS_INLINE_FUNCTION real_t shortest_image_bound2_quick(const ermod::PairParams& p, real_t x1, real_t x2,
+                                                          real_t x3) {
+  if (p.periodic == 0) return x1 * x1 + x2 * x2 + x3 * x3;
+  if (p.is_cuboid == 0) return shortest_image_bound2(p, x1, x2, x3);
+  real_t sum = 0;
+  for (int d = 0; d < 3; ++d) {
+    const real_t half = p.half_cell[d];
+    const real_t len = half + half;
+    real_t t = Kokkos::fabs(d == 0 ? x1 : (d == 1 ? x2 : x3));
+    if (t > half) {
+      if (t <= len + half)
+        t = len - t;  // the image one cell away, of either sign
+      else
+        t = t - len * Kokkos::round(t / len);
+    }
+    sum += t * t;
+  }
+  return sum;
 }
 
 // Sphere of the molecule whose n sites start at column "first" of
@@ -328,14 +358,31 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
           return;
         }
 
+        // the sphere of the solvent molecule, for the test of the
+        // single sites of the solute
+        const bool site_test = pretest && jsmax > 0;
+        real_t ck1 = 0, ck2 = 0, ck3 = 0, site_limit2 = 0;
+        if (site_test) {
+          ck1 = solvent_sphere(0, k);
+          ck2 = solvent_sphere(1, k);
+          ck3 = solvent_sphere(2, k);
+          const real_t limit = (solvent_sphere(3, k) + reach) * real_t(1.001);
+          site_limit2 = limit * limit;
+        }
+
         real_t uv = uvengy(k, cnt);
         for (int is = 0; is < ismax; ++is) {
           const int ati = ati0 + is;
-          const int ti = ljtype(ati) - 1;
-          const real_t qi = charge(ati);
           const real_t xi = sitepos(0, pos0 + is);
           const real_t yi = sitepos(1, pos0 + is);
           const real_t zi = sitepos(2, pos0 + is);
+          if (site_test && shortest_image_bound2_quick(p, xi - ck1, yi - ck2, zi - ck3) > site_limit2) {
+            // every pair of this site gives zero: its sum is zero
+            uv = uv + real_t(0);
+            continue;
+          }
+          const int ti = ljtype(ati) - 1;
+          const real_t qi = charge(ati);
 
           real_t pairep = 0;
           for (int js = 0; js < jsmax; ++js) {
