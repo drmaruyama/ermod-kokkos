@@ -296,8 +296,6 @@ struct PairLayout {
 #define ERMOD_RESTRICT
 #endif
 
-constexpr int pair_batch_max = 384;
-
 // Which error function the batches use: 0 = ermod::erf_single, which
 // the compiler works out for several pairs at once (single precision
 // only), 1 = that of the C library, pair by pair, as ermod::pair_energy
@@ -314,76 +312,84 @@ int& library_erf() {
   return choice;
 }
 
-// lj and cl of n pairs; x1, x2, x3 are the differences of the
-// coordinates as they are given to ermod::pair_energy. rst and arg are
-// work space.
-void pair_energy_batch(const ermod::PairParams& p, const int n, const real_t* ERMOD_RESTRICT x1,
-                       const real_t* ERMOD_RESTRICT x2, const real_t* ERMOD_RESTRICT x3,
-                       const real_t* ERMOD_RESTRICT eps, const real_t* ERMOD_RESTRICT sg2,
-                       const real_t* ERMOD_RESTRICT qq, real_t* ERMOD_RESTRICT lj, real_t* ERMOD_RESTRICT cl,
-                       real_t* ERMOD_RESTRICT rst, real_t* ERMOD_RESTRICT arg) {
+// lj and cl of the pairs of n sites of the solute with one site of a
+// solvent molecule. Of the solute sites: coordinates (cx, cy, cz),
+// charge (cq) and the Lennard-Jones parameters with the type of the
+// solvent site (ce, cs); of the solvent site: coordinates (xj, yj, zj)
+// and charge (qj). rst and arg are work space.
+void site_lanes(const ermod::PairParams& p, const int n, const real_t* ERMOD_RESTRICT cx,
+                const real_t* ERMOD_RESTRICT cy, const real_t* ERMOD_RESTRICT cz,
+                const real_t* ERMOD_RESTRICT cq, const real_t* ERMOD_RESTRICT ce,
+                const real_t* ERMOD_RESTRICT cs, const real_t xj, const real_t yj, const real_t zj,
+                const real_t qj, real_t* ERMOD_RESTRICT lj, real_t* ERMOD_RESTRICT cl,
+                real_t* ERMOD_RESTRICT rst, real_t* ERMOD_RESTRICT arg) {
   const real_t one = 1, four = 4;
   const real_t screen = p.screen;
   if (p.periodic != 0) {
     const real_t h1 = p.half_cell[0], h2 = p.half_cell[1], h3 = p.half_cell[2];
     for (int j = 0; j < n; ++j) {
-      const real_t a1 = h1 - std::fabs(h1 - std::fabs(x1[j]));
-      const real_t a2 = h2 - std::fabs(h2 - std::fabs(x2[j]));
-      const real_t a3 = h3 - std::fabs(h3 - std::fabs(x3[j]));
+      const real_t x1 = cx[j] - xj, x2 = cy[j] - yj, x3 = cz[j] - zj;
+      const real_t a1 = h1 - std::fabs(h1 - std::fabs(x1));
+      const real_t a2 = h2 - std::fabs(h2 - std::fabs(x2));
+      const real_t a3 = h3 - std::fabs(h3 - std::fabs(x3));
       const real_t dis2 = a1 * a1 + a2 * a2 + a3 * a3;
       const real_t r = std::sqrt(dis2);
-      const real_t invr2 = sg2[j] / dis2;
+      const real_t invr2 = cs[j] / dis2;
       const real_t invr6 = invr2 * invr2 * invr2;
-      lj[j] = four * eps[j] * invr6 * (invr6 - one);
+      lj[j] = four * ce[j] * invr6 * (invr6 - one);
       rst[j] = r;
       arg[j] = screen * r;
     }
   } else {
     for (int j = 0; j < n; ++j) {
-      const real_t a1 = x1[j], a2 = x2[j], a3 = x3[j];
+      const real_t a1 = cx[j] - xj, a2 = cy[j] - yj, a3 = cz[j] - zj;
       const real_t dis2 = a1 * a1 + a2 * a2 + a3 * a3;
       const real_t r = std::sqrt(dis2);
-      const real_t invr2 = sg2[j] / dis2;
+      const real_t invr2 = cs[j] / dis2;
       const real_t invr6 = invr2 * invr2 * invr2;
-      lj[j] = four * eps[j] * invr6 * (invr6 - one);
+      lj[j] = four * ce[j] * invr6 * (invr6 - one);
       rst[j] = r;
       arg[j] = screen * r;
     }
   }
 
-  // which pairs need the error function, and which the switching of
-  // the Lennard-Jones term
-  int inside[pair_batch_max], ninside = 0, shell[pair_batch_max], nshell = 0;
   const real_t upljcut = p.upljcut, lwljcut = p.lwljcut, reelcut = p.reelcut;
-  for (int j = 0; j < n; ++j) {
-    const real_t r = rst[j];
-    inside[ninside] = j;
-    ninside += (r >= reelcut) ? 0 : 1;
-    shell[nshell] = j;
-    nshell += (!(r > upljcut) && r > lwljcut) ? 1 : 0;
-  }
   if (library_erf() != 0) {
-    for (int j = 0; j < n; ++j) cl[j] = 0;  // in the place of erf where it is not needed
-    for (int m = 0; m < ninside; ++m) cl[inside[m]] = std::erf(arg[inside[m]]);
+    // that of the C library, for the pairs within the cutoff only
+    for (int j = 0; j < n; ++j) cl[j] = (rst[j] >= reelcut) ? real_t(0) : std::erf(arg[j]);
   } else {
     // for all pairs: cheaper than picking those within the cutoff
     for (int j = 0; j < n; ++j) cl[j] = static_cast<real_t>(ermod::erf_single(static_cast<float>(arg[j])));
   }
   for (int j = 0; j < n; ++j) {
     const real_t r = rst[j];
-    const real_t c = qq[j] * (one - cl[j]) / r;
+    const real_t qq = cq[j] * qj;
+    const real_t c = qq * (one - cl[j]) / r;
     cl[j] = (r >= reelcut) ? real_t(0) : c;
     lj[j] = (r > upljcut) ? real_t(0) : lj[j];
   }
-  for (int m = 0; m < nshell; ++m) {
-    const int j = shell[m];
-    lj[j] = ermod::pair_energy(p, x1[j], x2[j], x3[j], eps[j], sg2[j], qq[j]).lj;
+  // a pair in the switching range of the Lennard-Jones term
+  if (lwljcut < upljcut) {
+    for (int j = 0; j < n; ++j) {
+      const real_t r = rst[j];
+      if (!(r > upljcut) && r > lwljcut)
+        lj[j] = ermod::pair_energy(p, cx[j] - xj, cy[j] - yj, cz[j] - zj, ce[j], cs[j], cq[j] * qj).lj;
+    }
   }
 }
 
 // The work of the kernel below, pair of molecules by pair of
-// molecules, with the pairs of sites in batches. sphere_slt (4, ncnt)
-// and sphere_slv (4, slvmax) are the spheres of the molecules.
+// molecules. sphere_slt (4, ncnt) and sphere_slv (4, slvmax) are the
+// spheres of the molecules.
+//
+// For a solvent molecule, the sites of the solute within its reach are
+// picked first and what the pair energies need of them is copied side
+// by side: coordinates, charge, and the Lennard-Jones parameters with
+// each type of site the molecule has. The sites of the solvent
+// molecule are then taken one after the other, each with all the
+// picked sites of the solute at once (site_lanes). The sum of a site
+// of the solute over the sites of the molecule, and the sum of these
+// over the sites of the solute, are formed in the order of the kernel.
 bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& layout, const SystemSize& size,
                                   const int slvmax, const int ismax, const int* mol_begin_index,
                                   const int* numsite, const int* ljtype, const real_t* charge,
@@ -396,38 +402,53 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
   const int ntype = size.ljtype_max;
   const std::size_t nslv = static_cast<std::size_t>(slvmax);
 
-  real_t x1[pair_batch_max], x2[pair_batch_max], x3[pair_batch_max], eps[pair_batch_max], sg2[pair_batch_max],
-      qq[pair_batch_max], lj[pair_batch_max], cl[pair_batch_max], rst[pair_batch_max], arg[pair_batch_max];
-
-  // The sites of the solute configuration, one array per coordinate,
-  // and which of them are within reach of the solvent molecule at
-  // hand: the test of the sites is then a loop over plain arrays,
-  // which the compiler turns into vector instructions. "near" is read
-  // eight sites at a time.
-  static std::vector<real_t> sx, sy, sz;
+  // Of the solute configuration: one array per coordinate and one for
+  // the charges, so that the test of the sites is a loop over plain
+  // arrays, which the compiler turns into vector instructions; "near"
+  // (which sites are within reach of the solvent molecule at hand) is
+  // read eight sites at a time. type_eps and type_sg2 (site, type):
+  // the Lennard-Jones parameters of every site with every type.
+  static std::vector<real_t> sx, sy, sz, sq, type_eps, type_sg2;
   static std::vector<unsigned char> near;
+  // of the sites picked for a solvent molecule
+  static std::vector<int> picked;
+  static std::vector<real_t> cx, cy, cz, cq, ce, cs, lj, cl, rst, arg, pe;
   const std::size_t nsite_padded = (static_cast<std::size_t>(ismax) + 7) / 8 * 8;
-  sx.resize(nsite_padded);
-  sy.resize(nsite_padded);
-  sz.resize(nsite_padded);
+  for (std::vector<real_t>* v : {&sx, &sy, &sz, &sq, &cx, &cy, &cz, &cq, &ce, &cs, &lj, &cl, &rst, &arg, &pe})
+    v->resize(nsite_padded);
+  type_eps.resize(nsite_padded * ntype);
+  type_sg2.resize(nsite_padded * ntype);
+  picked.resize(nsite_padded + 8);
   near.assign(nsite_padded, 0);
   const bool periodic = (p.periodic != 0);
   const real_t h1 = p.half_cell[0], h2 = p.half_cell[1], h3 = p.half_cell[2];
   const real_t l1 = h1 + h1, l2 = h2 + h2, l3 = h3 + h3;
   const real_t f1 = l1 + h1, f2 = l2 + h2, f3 = l3 + h3;  // beyond: not the nearest image by one step
+  int tables_of = -1;  // the solute molecule type_eps and type_sg2 were made for
 
   for (int cnt = layout.cnt_begin; cnt < layout.cnt_end; ++cnt) {
     const int c = cnt - layout.cnt_begin;
     const int tagslt = (layout.sltlist != nullptr) ? layout.sltlist[cnt] : layout.tagslt;
     const int ati0 = mol_begin_index[tagslt - 1] - 1;
     const int pos0 = layout.shifted_solute ? ati0 + cnt * ismax : ati0;
-    const real_t* const cs = sphere_slt + 4 * static_cast<std::size_t>(c);
+    const real_t* const csph = sphere_slt + 4 * static_cast<std::size_t>(c);
     real_t* const uvcol = uvengy + nslv * cnt;
     for (int is = 0; is < ismax; ++is) {
       const real_t* const xs = sitepos + 3 * static_cast<std::size_t>(pos0 + is);
       sx[is] = xs[0];
       sy[is] = xs[1];
       sz[is] = xs[2];
+    }
+    if (tables_of != tagslt) {
+      for (int is = 0; is < ismax; ++is) {
+        const int ti = ljtype[ati0 + is] - 1;
+        sq[is] = charge[ati0 + is];
+        for (int t = 0; t < ntype; ++t) {
+          type_eps[nsite_padded * t + is] = ljene_mat[ti + ntype * t];
+          type_sg2[nsite_padded * t + is] = ljlensq_mat[ti + ntype * t];
+        }
+      }
+      tables_of = tagslt;
     }
 
     for (int k = 0; k < slvmax; ++k) {
@@ -439,21 +460,24 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
 
       // the two molecules as a whole
       if (ismax > 0 && jsmax > 0) {
-        const real_t dist2 = shortest_image_bound2(p, cs[0] - ck[0], cs[1] - ck[1], cs[2] - ck[2]);
-        const real_t limit = (cs[3] + ck[3] + reach) * real_t(1.001);
+        const real_t dist2 = shortest_image_bound2(p, csph[0] - ck[0], csph[1] - ck[1], csph[2] - ck[2]);
+        const real_t limit = (csph[3] + ck[3] + reach) * real_t(1.001);
         if (dist2 > limit * limit) {
           uvcol[k] = uvcol[k] + real_t(0);
           continue;
         }
       }
+      if (ismax <= 0) continue;
+      // The sites out of reach, or all of them if the molecule has no
+      // sites, add zero each; adding it once, at any place among the
+      // other sites, comes to the same.
+      real_t uv = uvcol[k] + real_t(0);
       if (jsmax <= 0) {
-        // no pairs: the sum of every site is zero
-        if (ismax > 0) uvcol[k] = uvcol[k] + real_t(0);
+        uvcol[k] = uv;
         continue;
       }
       const real_t site_limit = (ck[3] + reach) * real_t(1.001);
       const real_t site_limit2 = site_limit * site_limit;
-      const bool batches = (jsmax <= pair_batch_max);
 
       // ---- the sites of the solute within reach of this molecule
       {
@@ -482,62 +506,53 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
           }
         }
       }
-
-      // The sites out of reach add zero each; adding it once, at any
-      // place among the other sites, comes to the same.
-      real_t uv = uvcol[k] + real_t(0);
-      int npair = 0;
-      // the pairs collected so far: their energies, added site by site
-      auto flush = [&]() {
-        if (npair == 0) return;
-        pair_energy_batch(p, npair, x1, x2, x3, eps, sg2, qq, lj, cl, rst, arg);
-        for (int at = 0; at < npair; at += jsmax) {
-          real_t pairep = 0;
-          for (int js = 0; js < jsmax; ++js) pairep = pairep + lj[at + js] + cl[at + js];
-          uv = uv + pairep;
-        }
-        npair = 0;
-      };
+      // their numbers, in order
+      int n = 0;
       for (std::size_t first = 0; first < nsite_padded; first += 8) {
         std::uint64_t eight;
         std::memcpy(&eight, near.data() + first, 8);
         if (eight == 0) continue;
         for (int is = static_cast<int>(first); is < static_cast<int>(first) + 8; ++is) {
-          if (near[is] == 0) continue;
-          const int ati = ati0 + is;
-          const real_t xi = sx[is], yi = sy[is], zi = sz[is];
-          const int ti = ljtype[ati] - 1;
-          const real_t qi = charge[ati];
-          if (!batches) {
-            real_t pairep = 0;
-            for (int js = 0; js < jsmax; ++js) {
-              const int atj = atj0 + js;
-              const int tj = ljtype[atj] - 1;
-              const real_t* const xj = sitepos + 3 * static_cast<std::size_t>(atj);
-              const ermod::PairEnergy e =
-                  ermod::pair_energy(p, xi - xj[0], yi - xj[1], zi - xj[2], ljene_mat[ti + ntype * tj],
-                                     ljlensq_mat[ti + ntype * tj], qi * charge[atj]);
-              pairep = pairep + e.lj + e.cl;
-            }
-            uv = uv + pairep;
-            continue;
-          }
-          if (npair + jsmax > pair_batch_max) flush();
-          for (int js = 0; js < jsmax; ++js) {
-            const int atj = atj0 + js;
-            const int tj = ljtype[atj] - 1;
-            const real_t* const xj = sitepos + 3 * static_cast<std::size_t>(atj);
-            x1[npair] = xi - xj[0];
-            x2[npair] = yi - xj[1];
-            x3[npair] = zi - xj[2];
-            eps[npair] = ljene_mat[ti + ntype * tj];
-            sg2[npair] = ljlensq_mat[ti + ntype * tj];
-            qq[npair] = qi * charge[atj];
-            ++npair;
-          }
+          picked[n] = is;
+          n += near[is];
         }
       }
-      flush();
+      if (n == 0) {
+        uvcol[k] = uv;
+        continue;
+      }
+      for (int m = 0; m < n; ++m) {
+        const int is = picked[m];
+        cx[m] = sx[is];
+        cy[m] = sy[is];
+        cz[m] = sz[is];
+        cq[m] = sq[is];
+        pe[m] = 0;
+      }
+
+      // ---- the sites of the solvent molecule, each with all of them
+      int tj_copied = -1;
+      for (int js = 0; js < jsmax; ++js) {
+        const int atj = atj0 + js;
+        const int tj = ljtype[atj] - 1;
+        if (tj != tj_copied) {
+          const real_t* const row_eps = type_eps.data() + nsite_padded * tj;
+          const real_t* const row_sg2 = type_sg2.data() + nsite_padded * tj;
+          for (int m = 0; m < n; ++m) {
+            ce[m] = row_eps[picked[m]];
+            cs[m] = row_sg2[picked[m]];
+          }
+          tj_copied = tj;
+        }
+        const real_t* const xj = sitepos + 3 * static_cast<std::size_t>(atj);
+        site_lanes(p, n, cx.data(), cy.data(), cz.data(), cq.data(), ce.data(), cs.data(), xj[0], xj[1], xj[2],
+                   charge[atj], lj.data(), cl.data(), rst.data(), arg.data());
+        const real_t* ERMOD_RESTRICT plj = lj.data();
+        const real_t* ERMOD_RESTRICT pcl = cl.data();
+        real_t* ERMOD_RESTRICT ppe = pe.data();
+        for (int m = 0; m < n; ++m) ppe[m] = ppe[m] + plj[m] + pcl[m];
+      }
+      for (int m = 0; m < n; ++m) uv = uv + pe[m];
       uvcol[k] = uv;
     }
   }
