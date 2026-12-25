@@ -68,8 +68,7 @@ void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_
                        const int* uvmax, const int* uvsoft, const int* region_idx, const int* region_pecore,
                        const int* species, int maxdst, int slvmax, const real_t* uvengy, int* bins);
 void ermod_energy_counts(int numslv, int ermax, int maxdst, int slvmax, const int* species, const int* self_slot,
-                         const real_t* uvengy, const int* bins, int* counts, real_t* sum, real_t* least, real_t* most,
-                         int* undecided);
+                         const real_t* uvengy, const int* bins, int* counts, real_t* least, real_t* most, int* undecided);
 void ermod_dev_to_host_part(void* host, std::int64_t bytes);
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
@@ -321,9 +320,11 @@ class Erdst {
   std::vector<int> bin_species_;    // (slvmax) species of the molecule of every slot
   // the molecules of every solute configuration counted on the device
   // (ermod_energy_counts): per configuration the molecules per bin, and
-  // per species the sum, the smallest and the largest of the energies;
+  // per species the smallest and the largest of the energies;
   // "undecided" tells for which configurations the host has to go
-  // through the molecules itself, self_slot which slot is the solute
+  // through the molecules itself, self_slot which slot is the solute.
+  // counted_sum_: the sum of the energies of each species, formed on
+  // the host, for the solution system (the only one that uses it)
   std::vector<int> counted_bins_;                              // (ermax, maxdst)
   std::vector<real_t> counted_sum_, counted_least_, counted_most_;  // (numslv, maxdst)
   std::vector<int> undecided_, self_slot_;                     // (maxdst)
@@ -943,9 +944,10 @@ void Erdst::get_uv_energy_refs(const int stnum) {
 // The bins of all the energies of the frame, and the molecules of
 // every solute configuration counted into them, on the device; the
 // host then takes the counts (update_histogram). Neither the energies
-// nor the bins come to the host, except those of a configuration with
-// a molecule whose bin the device leaves to the host: its molecules
-// are gone through here as without a device.
+// nor the bins come to the host, with two exceptions: a configuration
+// with a molecule whose bin the device leaves to the host, whose
+// molecules are gone through here as without a device; and the
+// solution system, where the energies are summed on the host.
 void Erdst::find_bins() {
   if (!device_bins_) return;
   for (int k = 0; k < slvmax_; ++k) bin_species_[k] = m_.uvspec[tagpt_[k] - 1];
@@ -963,13 +965,26 @@ void Erdst::find_bins() {
       }
   }
   ermod_energy_counts(m_.numslv, m_.ermax, maxdst_, slvmax_, bin_species_.data(), self_slot_.data(), dev(uvengy_),
-                      dev(bins_), counted_bins_.data(), counted_sum_.data(), counted_least_.data(),
-                      counted_most_.data(), undecided_.data());
+                      dev(bins_), counted_bins_.data(), counted_least_.data(), counted_most_.data(), undecided_.data());
   for (int cnt = 0; cnt < maxdst_; ++cnt) {
-    if (undecided_[cnt] == 0) continue;
     const std::size_t at = static_cast<std::size_t>(slvmax_) * cnt;
-    ermod_dev_to_host_part(&uvengy_[at], static_cast<std::int64_t>(sizeof(real_t)) * slvmax_);
-    ermod_dev_to_host_part(&bins_[at], static_cast<std::int64_t>(sizeof(int)) * slvmax_);
+    // the energies of this configuration on the host: to go through
+    // its molecules, or (solution) to sum them
+    if (undecided_[cnt] != 0 || soln())
+      ermod_dev_to_host_part(&uvengy_[at], static_cast<std::int64_t>(sizeof(real_t)) * slvmax_);
+    if (undecided_[cnt] != 0) {
+      ermod_dev_to_host_part(&bins_[at], static_cast<std::int64_t>(sizeof(int)) * slvmax_);
+    } else if (soln()) {
+      // the sum of the energies of each species, in the order of the
+      // molecules as update_histogram forms it
+      real_t* const sum = &counted_sum_[static_cast<std::size_t>(m_.numslv) * cnt];
+      for (int q = 0; q < m_.numslv; ++q) sum[q] = 0;
+      for (int k = 0; k < slvmax_; ++k) {
+        if (k == self_slot_[cnt]) continue;
+        const int pti = bin_species_[k];
+        sum[pti - 1] = sum[pti - 1] + uvengy_[at + k];
+      }
+    }
   }
 }
 
@@ -985,7 +1000,7 @@ void Erdst::update_histogram(const int cnt) {
   const ermod::Counted* counted_or_null = nullptr;
   if (device_bins_ && undecided_[cnt - 1] == 0) {
     counted.counts = &counted_bins_[static_cast<std::size_t>(m_.ermax) * (cnt - 1)];
-    counted.sum = &counted_sum_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)];
+    counted.sum = soln() ? &counted_sum_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)] : nullptr;
     counted.least = &counted_least_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)];
     counted.most = &counted_most_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)];
     counted_or_null = &counted;

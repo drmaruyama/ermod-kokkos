@@ -259,7 +259,7 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
     // counted beforehand: what the loop below would leave
     for (int q = 0; q < mesh.ermax; ++q) insdst[q] = counted->counts[q];
     for (int q = 0; q < mesh.numslv; ++q) {
-      flceng[q] = counted->sum[q];
+      flceng[q] = (counted->sum != nullptr) ? counted->sum[q] : real_t(0);
       minuv[q + 1] = std::min(minuv[q + 1], counted->least[q]);
       maxuv[q + 1] = std::max(maxuv[q + 1], counted->most[q]);
     }

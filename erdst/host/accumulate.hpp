@@ -133,7 +133,9 @@ void normalize_block(const EneParam& p, const EnergyMesh& mesh, int division, do
 // last of its species:
 //   counts (ermax)   the number of molecules in each bin
 //   sum (numslv)     the sum of the energies with each species, the
-//                    molecules added in the order of their slots
+//                    molecules added in the order of their slots; or
+//                    null where it is not used (the reference solvent:
+//                    flceng is then left zero)
 //   least, most (numslv)  the smallest and the largest energy of each
 //                    species, or the largest and the smallest number
 //                    there is if it has no molecule
