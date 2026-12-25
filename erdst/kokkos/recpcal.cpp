@@ -387,7 +387,12 @@ ermod::real_t ermod_recpcal_solute_grid(
                 const int rc3 = wrap(grdval(2, sid) - cg3, ms3);
                 const real_t factor = chr * splval(cg1, 0, sid) *
                                       splval(cg2, 1, sid) * splval(cg3, 2, sid);
-                grid(rc1, rc2, rc3) += factor;
+                // Not "grid += factor": where the processor has a
+                // fused multiply-add, the compiler would merge the
+                // last product into the addition and change the last
+                // bit of the grid. This form keeps the product apart,
+                // as it always was.
+                Kokkos::atomic_add(&grid(rc1, rc2, rc3), factor);
               }
         });
   } else {
