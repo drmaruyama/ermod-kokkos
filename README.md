@@ -201,7 +201,7 @@ All are optional. "Set" means set to anything but `0`.
 |---|---|
 | `ERMOD_PLUGINS` | the directory of the trajectory plugins, for a program that is not installed (see above) |
 | `ERMOD_TIMING` | set: at its end the program prints the wall-clock time of each phase of the calculation (reading, insertion, real space, reciprocal space, accumulation, output, ...); with several processes, the mean over the processes and the largest value among them |
-| `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space; the results differ in the last digits (see below) |
+| `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
 | `ERMOD_LIBM_ERF` | set: on a CPU, the error function of the C library in real space; slower (see below) |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
@@ -227,6 +227,26 @@ in the last digits of the results:
 
 Use the same one for the solution and the reference solvent. On a GPU
 these variables have no effect.
+
+#### When to use `ERMOD_FAST_ERF`
+
+It is the fastest way to run on a CPU and is meant for production
+runs; it is not the default only because it changes the last digits of
+the output, so that a run cannot be compared digit by digit with one
+made without it.
+
+    export ERMOD_FAST_ERF=1
+    mpirun -np 4 erdst
+
+The change it makes was measured on one system only (the example under
+"Performance"). If in doubt for a system of your own, check it before
+relying on it: run the same input once with the variable and once
+without, each for the solution and for the reference solvent, work
+out the free energy of both with pyslvfe, and compare. The two values
+should differ by far less than the statistical error that pyslvfe
+prints; if they do, use the variable for the rest of the runs. A part
+of the trajectory is enough for this check, as both runs read the same
+frames.
 
 `parameters_er.example` at the top of this repository is an example of
 the file `parameters_er`. The scripts in `tools/` write the other input
@@ -269,6 +289,10 @@ grid 42 x 42 x 42, single precision, on a Sapphire Rapids processor
 Of the 54 s, 34 s are the real-space part, 10 s the potential grids of
 the solute (mostly the two Fourier transforms per insertion) and 4 s
 the reciprocal-space energies.
+
+Without `ERMOD_FAST_ERF` the real-space part takes 40 s instead of
+34 s. See "When to use `ERMOD_FAST_ERF`" above for what the variable
+changes and how to check it.
 
 ## Reproducibility
 
