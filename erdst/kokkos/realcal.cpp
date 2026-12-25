@@ -38,6 +38,16 @@
 #include "erf_single.hpp"
 #include "pair_energy.hpp"
 
+// The sites of the solute within reach of a solvent molecule can be
+// picked 16 at a time with AVX-512 (pick_sites_lanes below). Not where
+// the source goes through the CUDA compiler: the kernels of a device
+// do not use it.
+#if defined(__AVX512F__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__INTEL_COMPILER) && \
+    !defined(__NVCOMPILER) && !defined(__PGI) && !defined(__CUDACC__) && !defined(ERMOD_NO_PICK_LANES)
+#define ERMOD_PICK_LANES 16
+#include <immintrin.h>
+#endif
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -428,6 +438,142 @@ void site_lanes(const ermod::PairParams& p, const int n, const int whole, const 
   }
 }
 
+// How the sites of the solute within reach of a solvent molecule are
+// picked: 0 = as suits the build, 1 = one by one (the loops in
+// real_space_energy_one_thread). For the tests.
+int& pick_method() {
+  static int method = 0;
+  return method;
+}
+
+#if defined(ERMOD_PICK_LANES)
+// The sites of the solute within reach of a solvent molecule, 16 at a
+// time (AVX-512, single precision): the test of the loops in
+// real_space_energy_one_thread, and for the sites that pass it their
+// numbers, coordinates and charges written one after the other, in
+// order, into picked, cx, cy, cz and cq, which is what those loops and
+// the copies after them produce. The instruction that moves the
+// elements chosen by a mask to the front of a register does both the
+// list and the copies.
+//
+// sx, sy, sz, sq: the sites of the solute, readable up to ismax
+// rounded up to a multiple of 16. (c1, c2, c3): the centre of the
+// solvent molecule. l, f: the cell lengths, and one and a half of them
+// (see the caller). The outputs have room for 16 elements more than
+// are picked.
+//
+// Returns the number of sites picked, or -1 if a site is so far
+// outside the cell that the caller has to use the careful test.
+//
+// The squared distance may differ from that of the loops in the last
+// place (the compiler is free to fuse products and sums in either), so
+// a site just at the limit may be picked by one and not by the other.
+// That limit is beyond the cutoffs by a margin, where the pair
+// energies are zero either way.
+inline int pick_sites_lanes(const bool periodic, const int ismax, const float* ERMOD_RESTRICT sx,
+                            const float* ERMOD_RESTRICT sy, const float* ERMOD_RESTRICT sz,
+                            const float* ERMOD_RESTRICT sq, const float c1, const float c2, const float c3,
+                            const float* l, const float* f, const float limit2, int* ERMOD_RESTRICT picked,
+                            float* ERMOD_RESTRICT cx, float* ERMOD_RESTRICT cy, float* ERMOD_RESTRICT cz,
+                            float* ERMOD_RESTRICT cq) {
+  const __m512 vc1 = _mm512_set1_ps(c1), vc2 = _mm512_set1_ps(c2), vc3 = _mm512_set1_ps(c3);
+  const __m512 vl1 = _mm512_set1_ps(l[0]), vl2 = _mm512_set1_ps(l[1]), vl3 = _mm512_set1_ps(l[2]);
+  const __m512 vf1 = _mm512_set1_ps(f[0]), vf2 = _mm512_set1_ps(f[1]), vf3 = _mm512_set1_ps(f[2]);
+  const __m512 vlimit = _mm512_set1_ps(limit2);
+  __m512i number = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  const __m512i sixteen = _mm512_set1_epi32(16);
+  int n = 0;
+  unsigned odd = 0;
+  for (int is = 0; is < ismax; is += 16) {
+    const int left = ismax - is;
+    const __mmask16 valid = (left >= 16) ? static_cast<__mmask16>(0xFFFF) : static_cast<__mmask16>((1u << left) - 1u);
+    const __m512 x = _mm512_loadu_ps(sx + is), y = _mm512_loadu_ps(sy + is), z = _mm512_loadu_ps(sz + is);
+    __m512 t1 = x - vc1, t2 = y - vc2, t3 = z - vc3;
+    if (periodic) {
+      t1 = _mm512_abs_ps(t1);
+      t2 = _mm512_abs_ps(t2);
+      t3 = _mm512_abs_ps(t3);
+      odd |= static_cast<unsigned>(_mm512_mask_cmp_ps_mask(valid, t1, vf1, _CMP_GT_OQ)) |
+             static_cast<unsigned>(_mm512_mask_cmp_ps_mask(valid, t2, vf2, _CMP_GT_OQ)) |
+             static_cast<unsigned>(_mm512_mask_cmp_ps_mask(valid, t3, vf3, _CMP_GT_OQ));
+      // the nearer of the image in the cell and the next one
+      t1 = _mm512_min_ps(_mm512_abs_ps(vl1 - t1), t1);
+      t2 = _mm512_min_ps(_mm512_abs_ps(vl2 - t2), t2);
+      t3 = _mm512_min_ps(_mm512_abs_ps(vl3 - t3), t3);
+    }
+    const __m512 dist2 = t1 * t1 + t2 * t2 + t3 * t3;
+    // within reach: not (dist2 > limit2), as in the loops
+    const __mmask16 near = _mm512_mask_cmp_ps_mask(valid, dist2, vlimit, _CMP_NGT_UQ);
+    if (near != 0) {
+      _mm512_storeu_si512(picked + n, _mm512_maskz_compress_epi32(near, number));
+      _mm512_storeu_ps(cx + n, _mm512_maskz_compress_ps(near, x));
+      _mm512_storeu_ps(cy + n, _mm512_maskz_compress_ps(near, y));
+      _mm512_storeu_ps(cz + n, _mm512_maskz_compress_ps(near, z));
+      _mm512_storeu_ps(cq + n, _mm512_maskz_compress_ps(near, _mm512_loadu_ps(sq + is)));
+      n += __builtin_popcount(static_cast<unsigned>(near));
+    }
+    number = _mm512_add_epi32(number, sixteen);
+  }
+  return (odd != 0) ? -1 : n;
+}
+// The solvent molecules that may be within reach of a solute
+// configuration, 16 at a time: the test of the two molecules as a
+// whole, for all the solvent molecules, with the numbers k of those
+// that pass it written into "passed", in order. wx, wy, wz, wr: the
+// spheres of the solvent molecules, readable up to slvmax rounded up
+// to a multiple of 16; (c1, c2, c3) and reach_slt: the centre of the
+// solute and its radius plus the reach of the interactions; l and
+// invl: the cell lengths and their inverses. "passed" has room for 16
+// elements more than slvmax. Returns their number.
+//
+// The nearest image is found by rounding as in shortest_image_bound2;
+// the squared distance may differ from the one there in the last
+// place, which matters as little as in pick_sites_lanes.
+inline int near_molecules_lanes(const bool periodic, const int slvmax, const float* ERMOD_RESTRICT wx,
+                                const float* ERMOD_RESTRICT wy, const float* ERMOD_RESTRICT wz,
+                                const float* ERMOD_RESTRICT wr, const float c1, const float c2, const float c3,
+                                const float reach_slt, const float* l, const float* invl,
+                                int* ERMOD_RESTRICT passed) {
+  const __m512 vc1 = _mm512_set1_ps(c1), vc2 = _mm512_set1_ps(c2), vc3 = _mm512_set1_ps(c3);
+  const __m512 vl1 = _mm512_set1_ps(l[0]), vl2 = _mm512_set1_ps(l[1]), vl3 = _mm512_set1_ps(l[2]);
+  const __m512 vi1 = _mm512_set1_ps(invl[0]), vi2 = _mm512_set1_ps(invl[1]), vi3 = _mm512_set1_ps(invl[2]);
+  const __m512 vreach = _mm512_set1_ps(reach_slt), margin = _mm512_set1_ps(1.001f);
+  __m512i number = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  const __m512i sixteen = _mm512_set1_epi32(16);
+  const int nearest = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+  int n = 0;
+  for (int k = 0; k < slvmax; k += 16) {
+    const int left = slvmax - k;
+    const __mmask16 valid = (left >= 16) ? static_cast<__mmask16>(0xFFFF) : static_cast<__mmask16>((1u << left) - 1u);
+    __m512 t1 = vc1 - _mm512_loadu_ps(wx + k), t2 = vc2 - _mm512_loadu_ps(wy + k), t3 = vc3 - _mm512_loadu_ps(wz + k);
+    if (periodic) {
+      t1 = t1 - vl1 * _mm512_roundscale_ps(t1 * vi1, nearest);
+      t2 = t2 - vl2 * _mm512_roundscale_ps(t2 * vi2, nearest);
+      t3 = t3 - vl3 * _mm512_roundscale_ps(t3 * vi3, nearest);
+    }
+    const __m512 dist2 = t1 * t1 + t2 * t2 + t3 * t3;
+    const __m512 limit = (vreach + _mm512_loadu_ps(wr + k)) * margin;
+    const __mmask16 near = _mm512_mask_cmp_ps_mask(valid, dist2, limit * limit, _CMP_NGT_UQ);
+    _mm512_storeu_si512(passed + n, _mm512_maskz_compress_epi32(near, number));
+    n += __builtin_popcount(static_cast<unsigned>(near));
+    number = _mm512_add_epi32(number, sixteen);
+  }
+  return n;
+}
+
+// for the code to compile in double precision, where this is not used
+[[maybe_unused]] inline int pick_sites_lanes(bool, int, const double*, const double*, const double*,
+                                             const double*, double, double, double, const double*, const double*,
+                                             double, int*, double*, double*, double*, double*) {
+  return -1;
+}
+[[maybe_unused]] inline int near_molecules_lanes(bool, int, const double*, const double*, const double*,
+                                                 const double*, double, double, double, double, const double*,
+                                                 const double*, int*) {
+  return -1;
+}
+#endif
+
 // The work of the kernel below, pair of molecules by pair of
 // molecules. sphere_slt (4, ncnt) and sphere_slv (4, slvmax) are the
 // spheres of the molecules.
@@ -463,13 +609,35 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
   // of the sites picked for a solvent molecule
   static std::vector<int> picked;
   static std::vector<real_t> cx, cy, cz, cq, ce, cs, lj, cl, rst, arg, pe;
-  const std::size_t nsite_padded = (static_cast<std::size_t>(ismax) + 7) / 8 * 8;
+  // room: the sites in whole blocks of 16, and 16 elements more for
+  // the lists, which are written a block at a time
+  const std::size_t nsite_padded = (static_cast<std::size_t>(ismax) + 15) / 16 * 16;
   for (std::vector<real_t>* v : {&sx, &sy, &sz, &sq, &cx, &cy, &cz, &cq, &ce, &cs, &lj, &cl, &rst, &arg, &pe})
-    v->resize(nsite_padded);
+    v->resize(nsite_padded + 16);
   type_eps.resize(nsite_padded * ntype);
   type_sg2.resize(nsite_padded * ntype);
-  picked.resize(nsite_padded + 8);
+  picked.resize(nsite_padded + 16);
   near.assign(nsite_padded, 0);
+  // Of the solvent molecules: one array per coordinate of the centre
+  // of the sphere and one for the radius, and the list of those that
+  // pass the test of the molecules as a whole (near_molecules_lanes)
+  static std::vector<real_t> wx, wy, wz, wr;
+  static std::vector<int> passed;
+  bool molecules_by_lanes = false;
+#if defined(ERMOD_PICK_LANES)
+  molecules_by_lanes = std::is_same_v<real_t, float> && pick_method() == 0 && ismax > 0 && slvmax > 0;
+  if (molecules_by_lanes) {
+    const std::size_t nslv_padded = (nslv + 15) / 16 * 16;
+    for (std::vector<real_t>* v : {&wx, &wy, &wz, &wr}) v->resize(nslv_padded);
+    passed.resize(nslv_padded + 16);
+    for (std::size_t k = 0; k < nslv; ++k) {
+      wx[k] = sphere_slv[4 * k];
+      wy[k] = sphere_slv[4 * k + 1];
+      wz[k] = sphere_slv[4 * k + 2];
+      wr[k] = sphere_slv[4 * k + 3];
+    }
+  }
+#endif
   const bool periodic = (p.periodic != 0);
   const real_t h1 = p.half_cell[0], h2 = p.half_cell[1], h3 = p.half_cell[2];
   const real_t l1 = h1 + h1, l2 = h2 + h2, l3 = h3 + h3;
@@ -501,7 +669,29 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
       tables_of = tagslt;
     }
 
-    for (int k = 0; k < slvmax; ++k) {
+    // The solvent molecules to go through: all of them, or with
+    // near_molecules_lanes those that pass the test of the molecules
+    // as a whole. The others get what that test gives them below, zero
+    // added; a molecule on the list gets it too, which changes nothing
+    // (and a molecule without sites, which the test below lets
+    // through, gets just that either way).
+    int nloop = slvmax;
+#if defined(ERMOD_PICK_LANES)
+    if (molecules_by_lanes) {
+      const real_t ls[3] = {l1, l2, l3};
+      const real_t invl[3] = {real_t(1) / l1, real_t(1) / l2, real_t(1) / l3};
+      nloop = near_molecules_lanes(periodic, slvmax, wx.data(), wy.data(), wz.data(), wr.data(), csph[0], csph[1],
+                                   csph[2], csph[3] + reach, ls, invl, passed.data());
+      if (use_tagpt) {
+        for (int k = 0; k < slvmax; ++k)
+          if (layout.tagpt[k] != tagslt) uvcol[k] = uvcol[k] + real_t(0);
+      } else {
+        for (int k = 0; k < slvmax; ++k) uvcol[k] = uvcol[k] + real_t(0);
+      }
+    }
+#endif
+    for (int at = 0; at < nloop; ++at) {
+      const int k = molecules_by_lanes ? passed[at] : at;
       const int i = use_tagpt ? layout.tagpt[k] : k + 1;
       if (use_tagpt && i == tagslt) continue;
       const int atj0 = mol_begin_index[i - 1] - 1;
@@ -509,7 +699,7 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
       const real_t* const ck = sphere_slv + 4 * static_cast<std::size_t>(k);
 
       // the two molecules as a whole
-      if (ismax > 0 && jsmax > 0) {
+      if (!molecules_by_lanes && ismax > 0 && jsmax > 0) {
         const real_t dist2 = shortest_image_bound2(p, csph[0] - ck[0], csph[1] - ck[1], csph[2] - ck[2]);
         const real_t limit = (csph[3] + ck[3] + reach) * real_t(1.001);
         if (dist2 > limit * limit) {
@@ -529,48 +719,68 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
       const real_t site_limit = (ck[3] + reach) * real_t(1.001);
       const real_t site_limit2 = site_limit * site_limit;
 
-      // ---- the sites of the solute within reach of this molecule
-      {
-        const real_t c1 = ck[0], c2 = ck[1], c3 = ck[2];
-        const real_t* ERMOD_RESTRICT px = sx.data();
-        const real_t* ERMOD_RESTRICT py = sy.data();
-        const real_t* ERMOD_RESTRICT pz = sz.data();
-        unsigned char* ERMOD_RESTRICT pn = near.data();
-        if (periodic) {
-          int odd = 0;
-          for (int is = 0; is < ismax; ++is) {
-            real_t t1 = std::fabs(px[is] - c1), t2 = std::fabs(py[is] - c2), t3 = std::fabs(pz[is] - c3);
-            odd |= (t1 > f1) | (t2 > f2) | (t3 > f3);
-            // the nearer of the image in the cell and the next one:
-            // the smaller of t and |l - t|, which is |l - t| exactly
-            // when t > h (l = h + h). Both are worked out for every
-            // site and one is chosen, for the reason given in
-            // site_lanes.
-            const real_t u1 = std::fabs(l1 - t1), u2 = std::fabs(l2 - t2), u3 = std::fabs(l3 - t3);
-            t1 = (u1 < t1) ? u1 : t1;
-            t2 = (u2 < t2) ? u2 : t2;
-            t3 = (u3 < t3) ? u3 : t3;
-            pn[is] = (t1 * t1 + t2 * t2 + t3 * t3 > site_limit2) ? 0 : 1;
-          }
-          if (odd != 0)  // sites far outside the cell: the careful way
-            for (int is = 0; is < ismax; ++is)
-              pn[is] = (shortest_image_bound2_quick(p, px[is] - c1, py[is] - c2, pz[is] - c3) > site_limit2) ? 0 : 1;
-        } else {
-          for (int is = 0; is < ismax; ++is) {
-            const real_t t1 = px[is] - c1, t2 = py[is] - c2, t3 = pz[is] - c3;
-            pn[is] = (t1 * t1 + t2 * t2 + t3 * t3 > site_limit2) ? 0 : 1;
+      // ---- the sites of the solute within reach of this molecule:
+      // their numbers in picked, in order, and their coordinates and
+      // charges side by side in cx, cy, cz and cq
+      int n = -1;
+#if defined(ERMOD_PICK_LANES)
+      if (std::is_same_v<real_t, float> && pick_method() == 0) {
+        const real_t ls[3] = {l1, l2, l3}, fs[3] = {f1, f2, f3};
+        n = pick_sites_lanes(periodic, ismax, sx.data(), sy.data(), sz.data(), sq.data(), ck[0], ck[1], ck[2], ls, fs,
+                             site_limit2, picked.data(), cx.data(), cy.data(), cz.data(), cq.data());
+      }
+#endif
+      if (n < 0) {
+        // one by one (also when a site is far outside the cell)
+        {
+          const real_t c1 = ck[0], c2 = ck[1], c3 = ck[2];
+          const real_t* ERMOD_RESTRICT px = sx.data();
+          const real_t* ERMOD_RESTRICT py = sy.data();
+          const real_t* ERMOD_RESTRICT pz = sz.data();
+          unsigned char* ERMOD_RESTRICT pn = near.data();
+          if (periodic) {
+            int odd = 0;
+            for (int is = 0; is < ismax; ++is) {
+              real_t t1 = std::fabs(px[is] - c1), t2 = std::fabs(py[is] - c2), t3 = std::fabs(pz[is] - c3);
+              odd |= (t1 > f1) | (t2 > f2) | (t3 > f3);
+              // the nearer of the image in the cell and the next one:
+              // the smaller of t and |l - t|, which is |l - t| exactly
+              // when t > h (l = h + h). Both are worked out for every
+              // site and one is chosen, for the reason given in
+              // site_lanes.
+              const real_t u1 = std::fabs(l1 - t1), u2 = std::fabs(l2 - t2), u3 = std::fabs(l3 - t3);
+              t1 = (u1 < t1) ? u1 : t1;
+              t2 = (u2 < t2) ? u2 : t2;
+              t3 = (u3 < t3) ? u3 : t3;
+              pn[is] = (t1 * t1 + t2 * t2 + t3 * t3 > site_limit2) ? 0 : 1;
+            }
+            if (odd != 0)  // sites far outside the cell: the careful way
+              for (int is = 0; is < ismax; ++is)
+                pn[is] = (shortest_image_bound2_quick(p, px[is] - c1, py[is] - c2, pz[is] - c3) > site_limit2) ? 0 : 1;
+          } else {
+            for (int is = 0; is < ismax; ++is) {
+              const real_t t1 = px[is] - c1, t2 = py[is] - c2, t3 = pz[is] - c3;
+              pn[is] = (t1 * t1 + t2 * t2 + t3 * t3 > site_limit2) ? 0 : 1;
+            }
           }
         }
-      }
-      // their numbers, in order
-      int n = 0;
-      for (std::size_t first = 0; first < nsite_padded; first += 8) {
-        std::uint64_t eight;
-        std::memcpy(&eight, near.data() + first, 8);
-        if (eight == 0) continue;
-        for (int is = static_cast<int>(first); is < static_cast<int>(first) + 8; ++is) {
-          picked[n] = is;
-          n += near[is];
+        // their numbers, in order
+        n = 0;
+        for (std::size_t first = 0; first < nsite_padded; first += 8) {
+          std::uint64_t eight;
+          std::memcpy(&eight, near.data() + first, 8);
+          if (eight == 0) continue;
+          for (int is = static_cast<int>(first); is < static_cast<int>(first) + 8; ++is) {
+            picked[n] = is;
+            n += near[is];
+          }
+        }
+        for (int m = 0; m < n; ++m) {
+          const int is = picked[m];
+          cx[m] = sx[is];
+          cy[m] = sy[is];
+          cz[m] = sz[is];
+          cq[m] = sq[is];
         }
       }
       if (n == 0) {
@@ -580,15 +790,14 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
       // filled up to a multiple of fill_unit with the last of them
       // (see site_lanes); the energies of these copies are not used
       const int whole = (n + fill_unit - 1) / fill_unit * fill_unit;
-      for (int m = n; m < whole; ++m) picked[m] = picked[n - 1];
-      for (int m = 0; m < whole; ++m) {
-        const int is = picked[m];
-        cx[m] = sx[is];
-        cy[m] = sy[is];
-        cz[m] = sz[is];
-        cq[m] = sq[is];
-        pe[m] = 0;
+      for (int m = n; m < whole; ++m) {
+        picked[m] = picked[n - 1];
+        cx[m] = cx[n - 1];
+        cy[m] = cy[n - 1];
+        cz[m] = cz[n - 1];
+        cq[m] = cq[n - 1];
       }
+      for (int m = 0; m < whole; ++m) pe[m] = 0;
 
       // ---- the sites of the solvent molecule, each with all of them
       int tj_copied = -1;
@@ -811,6 +1020,17 @@ void ermod_realcal_set_library_erf(int choice) {
 // 0 = look at every pair of sites, 2 = as 1 and count the pairs of
 // molecules left out by the next kernel (ermod_realcal_skipped).
 void ermod_realcal_set_pretest(int mode) { pretest_mode() = mode; }
+
+// For the tests: how the batches of a single thread pick the sites of
+// the solute within reach of a solvent molecule, 0 = as suits the
+// build, 1 = one by one (see pick_method).
+void ermod_realcal_set_pick(int method) {
+#if defined(KOKKOS_ENABLE_SERIAL)
+  pick_method() = method;
+#else
+  (void)method;
+#endif
+}
 std::int64_t ermod_realcal_skipped() { return pretest_skipped(); }
 
 }  // extern "C"

@@ -38,6 +38,7 @@ using R = ermod::real_t;
 extern "C" {
 void ermod_realcal_set_pretest(int mode);
 void ermod_realcal_set_library_erf(int choice);
+void ermod_realcal_set_pick(int method);
 std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext,
@@ -327,17 +328,22 @@ int main(int argc, char** argv) {
           Kokkos::deep_copy(ermod::FortranView<R*>(uv.data(), uv.size()), d_uv);
 
           // ---- the same with every pair of sites looked at: the test
-          // of the molecules as a whole must not change a single bit
-          // and, second, with the other error function of the batches
-          // of a single thread: the same within the last places
+          // of the molecules as a whole must not change a single bit;
+          // second, with the other error function of the batches of a
+          // single thread: the same within the last places; third,
+          // with the molecules and sites within reach picked one by
+          // one and not 16 at a time (where the build has that): not
+          // a single bit either
           bool same_bits = true;
-          for (int variant = 0; variant < 2; ++variant) {
+          for (int variant = 0; variant < 3; ++variant) {
           std::vector<R> uv_all(slvmax * ncol, R(0.25));
           auto d_uv_all = to_device("uvengy_all", uv_all);
           if (variant == 0)
             ermod_realcal_set_pretest(0);
-          else
+          else if (variant == 1)
             ermod_realcal_set_library_erf(0);
+          else
+            ermod_realcal_set_pick(1);
           switch (kernel) {
             case SOLN:
               ermod_realcal_soln(&p, maxdst, slvmax, s.ismax, s.nummol, s.numatm, s.numatm_ext, s.ntype,
@@ -358,8 +364,9 @@ int main(int argc, char** argv) {
           }
           ermod_realcal_set_pretest(1);
           ermod_realcal_set_library_erf(1);
+          ermod_realcal_set_pick(0);
           Kokkos::deep_copy(ermod::FortranView<R*>(uv_all.data(), uv_all.size()), d_uv_all);
-          if (variant == 0) {
+          if (variant != 1) {
             same_bits = same_bits && (std::memcmp(uv.data(), uv_all.data(), uv.size() * sizeof(R)) == 0);
           } else {
             for (std::size_t q = 0; q < uv.size(); ++q)
@@ -393,7 +400,9 @@ int main(int argc, char** argv) {
     // must be the same bit for bit as with every pair looked at.
     for (int trial = 0; trial < 12; ++trial)
       for (int geom = 0; geom < 3; ++geom) {
-        const int nsolv = 300, nins = 5, ismax = 9;
+        // (a solute of more than 32 sites in every fourth trial, for the
+        // picking of the sites 16 at a time)
+        const int nsolv = 300, nins = 5, ismax = (trial % 4 == 3) ? 41 : 9;
         System b;
         b.ismax = ismax;
         b.ntype = 2;
@@ -471,11 +480,14 @@ int main(int argc, char** argv) {
           std::vector<R> start(slvmax * ncolumn);
           for (int q = 0; q < slvmax * ncolumn; ++q)
             start[q] = (q % 5 == 0) ? R(-0.0) : (q % 5 == 1) ? R(U(rng) - 0.5) : R(0);
-          std::vector<R> got[2];
+          // pass 0: every pair; 1: with the tests; 2: with the tests,
+          // molecules and sites picked one by one
+          std::vector<R> got[3];
           std::int64_t skipped = 0;
-          for (int pass = 0; pass < 2; ++pass) {
+          for (int pass = 0; pass < 3; ++pass) {
             auto d_uv = to_device("uvengy", start);
             ermod_realcal_set_pretest(pass == 0 ? 0 : 2);
+            ermod_realcal_set_pick(pass == 2 ? 1 : 0);
             switch (kernel) {
               case SOLN:
                 ermod_realcal_soln(&p, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype, d_sltlist.data(),
@@ -495,12 +507,14 @@ int main(int argc, char** argv) {
             }
             if (pass == 1) skipped = ermod_realcal_skipped();
             ermod_realcal_set_pretest(1);
+            ermod_realcal_set_pick(0);
             got[pass].resize(start.size());
             Kokkos::deep_copy(ermod::FortranView<R*>(got[pass].data(), got[pass].size()), d_uv);
           }
           int differ = 0, interacting = 0;
           for (std::size_t q = 0; q < start.size(); ++q) {
             if (std::memcmp(&got[0][q], &got[1][q], sizeof(R)) != 0) ++differ;
+            if (std::memcmp(&got[0][q], &got[2][q], sizeof(R)) != 0) ++differ;
             if (std::memcmp(&got[0][q], &start[q], sizeof(R)) != 0) ++interacting;
           }
           const std::int64_t pairs = static_cast<std::int64_t>(slvmax) * ncolumn;
