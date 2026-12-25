@@ -36,6 +36,54 @@ C++20 without Kokkos, compiled without fused multiply-add
 machine it is built on. MPI is used in `parallel/parallel.cpp` only;
 built without MPI, the same functions serve a single process.
 
+## Two forms of a step
+
+A kernel written for a device with thousands of threads is not what a
+single core runs fastest, and the other way round. Several steps
+therefore exist in two forms, which give the same result: one for a
+single thread on the host (Kokkos Serial) and one for a device with
+many threads.
+
+| Step | Single thread | Many threads |
+|---|---|---|
+| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | the kernel, one thread per solvent molecule |
+| Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, one thread per grid plane |
+| Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | the kernel, one thread per molecule and configuration |
+| Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by pairs of bins |
+| Bins of the energies (`kokkos/engproc.cpp`) | found on the host | found by a kernel |
+
+`ermod::many_thread_paths()` makes the choice (false for Kokkos Serial
+only); the environment variable `ERMOD_DEVICE_PATHS` (0 or 1) overrides
+it for all but the reciprocal-space energies, so that the forms meant
+for a GPU can be run where there is none.
+
+Rules these forms follow, learned the hard way:
+
+- The same terms in the same order. A sum in single precision depends
+  on the order of its terms; a form that adds in another order gives
+  other last digits, and a histogram turns that into visible
+  differences. Adding zero, and leaving out what is certainly zero, is
+  free.
+- On a GPU nothing is added to one place by several threads unless the
+  result cannot depend on their order (whole numbers; never
+  floating-point sums): that made runs differ from each other.
+- On a GPU no thread walks through a long array step by step: it is
+  far slower there than on the host.
+- A product and a sum may be fused into one operation by the compiler
+  where the processor has it, and compilers differ in where they do so
+  (GCC 13 decides differently from GCC 11, and differently for the
+  same line in two places). Where two forms must agree to the last
+  bit and the compiler's choice was seen to differ, the operation is
+  written out (`host/erf_float.hpp`) or fusing is switched off for the
+  function (`spread_one_thread` in `kokkos/recpcal.cpp`). The tests
+  compare the forms bit for bit and report where the kernel and the
+  single-thread form differ for this reason.
+- Code written with the instructions of one processor family
+  (`host/erf_single.hpp`, `host/erf_float.hpp`, `pick_sites_lanes` and
+  `near_molecules_lanes` in `kokkos/realcal.cpp`, for AVX-512 and
+  AVX2) always has a plain form next to it, used elsewhere and
+  compared with it in the tests.
+
 ## Layout
 
 - `driver/erdst.cpp` : the main program. It follows the Fortran program
@@ -62,7 +110,10 @@ built without MPI, the same functions serve a single process.
   input as Fortran reads it), `topology.cpp` (molecules and force
   field), `insertion.cpp` (insertion of the solute, reference
   structure), `energy_mesh.cpp` (mesh of the energy histograms, bin of
-  an energy), `accumulate.cpp` (one configuration into the histograms,
+  an energy), `erf_single.hpp` and `erf_float.hpp` (the error function
+  of the real-space part on a CPU: rounded from double precision, and
+  in single precision throughout),
+  `accumulate.cpp` (one configuration into the histograms,
   averages of a block), `trajectory.cpp` (reading the configurations),
   `vmd_frames.cpp` and `vmdfio.c` (its connection to the VMD plugins;
   part of the program only), `output.cpp` (the output files), `fortran_format.hpp`
@@ -115,15 +166,13 @@ tests, 24 with MPI.
 - `run_soln_processes` (with MPI) : the solution system must give the
   same result with one process and with two.
 - `run_<system>_device_paths` : the same runs with the environment
-  variable `ERMOD_DEVICE_PATHS=1`. Three steps exist in two forms that
-  give the same result, one for a single thread on the host and one
-  for a device with many threads: the correlation matrix (by columns,
-  or by pairs of bins), the potential grids of the solute
-  configurations (one by one, or in batches), and the bins of the
-  energies (found on the host, or by a kernel). Kokkos Serial uses the
-  first forms and everything else the second; `ERMOD_DEVICE_PATHS`
-  (0 or 1) overrides the choice, so that the forms meant for a GPU are
-  run where there is none.
+  variable `ERMOD_DEVICE_PATHS=1`, that is with the forms meant for a
+  device with many threads (see "Two forms of a step").
+
+The kernel tests also compare the two forms of a step, and the ways a
+form can be compiled (several pairs at once or one by one), bit for
+bit; functions named `ermod_..._set_...` choose among them for that
+purpose only.
 
 After a change that is meant to alter results, the references are
 renewed by copying `aveuv.tt`, `weight_*`, `uvrange.tt` and `flcuv.tt`

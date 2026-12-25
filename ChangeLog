@@ -11,72 +11,68 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     on CPUs).
     * Environment variable ERMOD_TIMING: erdst prints, at its end, the
     wall-clock time spent in each phase of the calculation.
-    * The correlation matrix (corref, corsln) takes the solute
-    configurations of a frame in one step on the device instead of one
-    step per configuration. The values are the same.
-    * CPU (Kokkos Serial): the correlation matrix is updated by whole
-    columns, with loops the compiler turns into vector instructions.
-    The values are the same.
-    * CPU (Kokkos Serial): in real space the pairs of sites of a
-    solvent molecule with the solute are worked out in batches, and the
-    sites of the solute within reach of the molecule are found by a
-    loop over plain arrays, so that the compiler can use vector
-    instructions (AVX2 or AVX-512 where Kokkos is built for them, see
-    Kokkos_ARCH_NATIVE in README.md).
-    With AVX-512 the solvent molecules and the sites of the solute
-    within reach are picked 16 at a time, with AVX2 8 at a time. The
-    values are the same.
-    * CPU (Kokkos Serial, single precision): the error function of the
-    Coulomb term in real space is worked out by erdst itself
-    (polynomials in double precision, rounded; the nearest
-    single-precision number in all but a few cases in a million) and
-    no longer by the C library, which is off by one step for about two
-    arguments in a hundred. Results change in the last digits.
-    Environment variable ERMOD_LIBM_ERF: the function of the C library
-    as before, for results identical to those of earlier versions.
-    Where the compiler may use AVX-512 or AVX2, it is worked out for 8
-    or 4 pairs at once, with the same values.
-    Environment variable ERMOD_FAST_ERF: the error function worked out
-    in single precision throughout (the nearest number or the one next
-    to it), faster; the results differ in the last digits.
-    * CPU (Kokkos Serial): the reciprocal-space energies with the
-    solvent molecules are worked out for several solute configurations
-    (insertions) side by side, 32 at a time with the sums kept in
-    vector registers, and the solvent molecules are taken in the order
-    of their place on the grid. The values are the same.
-    * Reciprocal space, CPU (Kokkos Serial): no integer division for
-    every grid point a site touches; the charges of a solute are spread
-    by a plain loop (it was a kernel with an atomic addition per grid
-    point), and its grid is cleared just before. The values are the
-    same.
-    * The self-energy and Green-function steps of the reciprocal-space
-    part no longer work out three grid indices per grid point. The
-    values are the same.
+    * Environment variable ERMOD_DEBUG: prints the terms of the
+    self-energy of every insertion.
+    * cmake and erdst warn when the program is built without
+    optimization.
+* Performance, on any device (the values are the same):
     * Real space: a solvent molecule farther from the solute than the
     cutoffs, as judged from one distance between the two molecules, is
     left out without going through its pairs of sites; for the others,
     the sites of the solute too far from the solvent molecule are
-    passed over. The values are the same.
-    * On a GPU the correlation matrix is updated element by element,
-    so that no single thread carries most of the work. The values are
-    the same.
-    * On a GPU the bins of the solute-solvent energies are found by a
-    kernel; the host only counts. The values are the same.
-    * On a GPU the potential grids of the solute configurations
-    (insertions) of a frame are made together, with one kernel and one
-    batched transform, instead of half a dozen kernels per
+    passed over.
+    * The correlation matrix (corref, corsln) takes the solute
+    configurations of a frame in one step instead of one step per
     configuration.
-    * On a GPU the charges of the solute are spread over the grid in a
-    fixed order. Before, the order depended on how the threads
-    happened to run, and with a solute of more than a few dozen sites
-    the last digits of the results differed from run to run.
-    * On a GPU the self-energy of the solute in reciprocal space is
-    summed plane by plane of the grid, in a fixed order, for all
-    configurations of a block by one kernel.
-    * cmake and erdst warn when the program is built without
-    optimization.
-    * Environment variable ERMOD_DEBUG: prints the terms of the
-    self-energy of every insertion.
+    * The self-energy and Green-function steps of the reciprocal-space
+    part no longer work out three grid indices per grid point.
+* Performance, on a CPU (Kokkos Serial; the values are the same unless
+  noted). With these a run on one core takes about a third of the time
+  of ERmod 1.0.5; see "Performance" in README.md.
+    * Real space: the pairs of sites of a solvent molecule with the
+    solute are worked out in batches, with loops over plain arrays that
+    the compiler turns into vector instructions (AVX2 or AVX-512 where
+    Kokkos is built for them: Kokkos_ARCH_NATIVE, see README.md). With
+    AVX-512 the solvent molecules and the sites of the solute within
+    reach are picked 16 at a time, with AVX2 8 at a time.
+    * Real space, single precision: the error function of the Coulomb
+    term is worked out by erdst itself (polynomials in double
+    precision, rounded; the nearest single-precision number in all but
+    a few cases in a million), for 8 or 4 pairs at once with AVX-512 or
+    AVX2, and no longer by the C library, which is off by one step for
+    about two arguments in a hundred. Results change in the last
+    digits.
+    Environment variable ERMOD_LIBM_ERF: the function of the C library
+    as before, for results identical to those with it.
+    Environment variable ERMOD_FAST_ERF: the error function worked out
+    in single precision throughout (the nearest number or the one next
+    to it), a quarter of the work; the results differ in the last
+    digits.
+    * Reciprocal space: the energies with the solvent molecules are
+    worked out for 32 solute configurations (insertions) side by side,
+    with the sums kept in vector registers, and the solvent molecules
+    are taken in the order of their place on the grid; no integer
+    division for every grid point a site touches.
+    * Reciprocal space: the charges of a solute are spread by a plain
+    loop (it was a kernel with an atomic addition per grid point), and
+    its grid is cleared just before.
+    * The correlation matrix is updated by whole columns, with loops
+    the compiler turns into vector instructions.
+* Performance and reproducibility, on a GPU:
+    * The potential grids of the solute configurations (insertions) of
+    a frame are made together, with one kernel and one batched
+    transform, instead of half a dozen kernels per configuration.
+    * The charges of the solute are spread over the grid in a fixed
+    order. Before, the order depended on how the threads happened to
+    run, and with a solute of more than a few dozen sites the last
+    digits of the results differed from run to run.
+    * The self-energy of the solute in reciprocal space is summed plane
+    by plane of the grid, in a fixed order, for all configurations of a
+    block by one kernel.
+    * The correlation matrix is updated element by element, so that no
+    single thread carries most of the work. The values are the same.
+    * The bins of the solute-solvent energies are found by a kernel;
+    the host only counts. The values are the same.
 * Build System:
     * CMake in place of configure and make; see README.md for the steps
     from Kokkos to erdst.
@@ -116,8 +112,9 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * RefInfo: lines shorter than six characters are accepted.
 * Misc:
     * Results can differ from those of the Fortran version in the last
-    place, depending on the mathematical library the program is linked
-    with (erf, erfc).
+    digits, depending on the device, on the instructions and the
+    compiler the program is built with, and on the mathematical
+    library it is linked with; see "Reproducibility" in README.md.
     * The settings block_threshold, solute_self_calc, solute_LatticeSum,
     solute_cut_ele, solute_cut_lwlj and solute_cut_uplj of ERmod are not
     available, as they were not in the GPU version. A parameters_er that

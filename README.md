@@ -192,32 +192,41 @@ mpirun -np 8 erdst         # eight processes
   run from the build directory finds them through the environment
   variable `ERMOD_PLUGINS`, which names the directory of the plugins
   (`vmdplugins/libexec`).
-- With the environment variable `ERMOD_TIMING` set (to anything but
-  `0`), the program prints at its end where the time went: seconds of
-  wall-clock time per phase of the calculation (reading, insertion,
-  real space, reciprocal space, accumulation, output, ...). With
-  several processes, the mean over the processes and the largest value
-  among them.
-- On a CPU (Kokkos Serial, single precision) the error function of
-  the Coulomb term in real space is worked out by `erdst` itself and
-  no longer by the C library: for 8 or 4 pairs at once where the
-  compiler may use AVX-512 or AVX2 (as with `Kokkos_ARCH_NATIVE` on
-  such a processor), else pair by pair, with the same values. These
-  values and those of the C library agree to within the last place of
-  single precision. With the
-  environment variable `ERMOD_LIBM_ERF` set (to anything but `0`) the
-  function of the C library is used; the run is slower and its results
-  are those of earlier versions to the last digit.
-- With the environment variable `ERMOD_FAST_ERF` set (to anything but
-  `0`) that error function is worked out in single precision
-  throughout, which is a quarter of the work: the real-space part of a
-  run takes about a quarter less time. Its values are the nearest
-  single-precision number or the one next to it, so the results differ
-  from those of the default in the last digits. This choice is there
-  to be tried: use the same one for the solution and the reference
-  solvent.
-- With the environment variable `ERMOD_DEBUG` set, the terms of the
-  self-energy of every insertion are printed to standard error.
+
+### Environment variables
+
+All are optional. "Set" means set to anything but `0`.
+
+| Variable | Effect |
+|---|---|
+| `ERMOD_PLUGINS` | the directory of the trajectory plugins, for a program that is not installed (see above) |
+| `ERMOD_TIMING` | set: at its end the program prints the wall-clock time of each phase of the calculation (reading, insertion, real space, reciprocal space, accumulation, output, ...); with several processes, the mean over the processes and the largest value among them |
+| `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space; the results differ in the last digits (see below) |
+| `ERMOD_LIBM_ERF` | set: on a CPU, the error function of the C library in real space; slower (see below) |
+| `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
+
+### The error function on a CPU
+
+In real space the Coulomb term needs the error function for every pair
+of sites within the cutoff; on a CPU (Kokkos Serial, single precision)
+it is the largest single piece of that part. There are three ways to
+work it out, which differ in the last place of single precision and so
+in the last digits of the results:
+
+- by default, with polynomials in double precision, rounded: the
+  nearest single-precision number in all but a few cases in a million;
+- with `ERMOD_FAST_ERF`, in single precision throughout: the nearest
+  number for three arguments in four and the one next to it for the
+  others. This is a quarter of the work. On the example under
+  "Performance" the real-space part took 34 s instead of 40 s, and the
+  solvation free energy changed by 0.005 kcal/mol, with a statistical
+  error of 4 kcal/mol;
+- with `ERMOD_LIBM_ERF`, with the function of the C library, pair by
+  pair, as the Fortran program does it: off by one step for about two
+  arguments in a hundred, and the slowest of the three.
+
+Use the same one for the solution and the reference solvent. On a GPU
+these variables have no effect.
 
 `parameters_er.example` at the top of this repository is an example of
 the file `parameters_er`. The scripts in `tools/` write the other input
@@ -227,6 +236,61 @@ The free energy is then calculated with pyslvfe, in the directory that
 holds the two directories of the `erdst` runs, `soln/` and `refs/`, and
 the file `parameters_fe`; `parameters_fe.example` is an example of
 that file.
+
+## Performance
+
+On a CPU most of the time goes into loops that the compiler turns into
+vector instructions, and three pieces are written for those
+instructions by hand (the error function, the choice of the molecules
+and sites within reach in real space, and the sums of the
+reciprocal-space energies). What the program can use is decided when
+Kokkos is built:
+
+- with `Kokkos_ARCH_NATIVE=ON` (or the option that names the
+  processor) on a processor with AVX-512 or AVX2, all of it is used;
+- without, the program is built for any x86-64 processor, and the
+  real-space part was measured to take about three times as long;
+- on other processors (ARM, with or without SVE) the program should
+  run, with the loops left to the compiler and the three hand-written
+  pieces in their plain form; this has not been tried.
+
+As an example, a solute of 272 sites (Trp-cage) in 10000 water
+molecules, reference solvent with 100 frames of 200 insertions each,
+grid 42 x 42 x 42, single precision, on a Sapphire Rapids processor
+(GCC 11, `Kokkos_ARCH_NATIVE`):
+
+| | Wall-clock time |
+|---|---|
+| one process, with `ERMOD_FAST_ERF` | 54 s |
+| four processes (MPI), with `ERMOD_FAST_ERF` | 15 s |
+| one NVIDIA GPU, one process | 4.8 s |
+| for comparison: ERmod 1.0.5 (Intel compiler, MKL), one process | 185 s |
+
+Of the 54 s, 34 s are the real-space part, 10 s the potential grids of
+the solute (mostly the two Fourier transforms per insertion) and 4 s
+the reciprocal-space energies.
+
+## Reproducibility
+
+A run repeated with the same executable on the same kind of device
+gives the same output, to the last digit. The last digits depend on:
+
+- the device: a GPU and a CPU add in different orders;
+- the instructions the program is built for: with a fused multiply-add
+  (`Kokkos_ARCH_NATIVE` on current processors) a product and a sum are
+  rounded once, without it twice;
+- the compiler and its version, which decides where products and sums
+  are fused (GCC 13, for one, decides differently from GCC 11);
+- the mathematical library the program is linked with (`erf`, `erfc`,
+  `exp`, `log`): an executable linked by an Intel compiler, for
+  instance, takes them from Intel's library;
+- the choice of the error function on a CPU (above).
+
+These differences are of the order of the last place of single
+precision in an energy. In the histograms they can show up as changes
+of a tenth of a percent in single bins, because a molecule whose energy
+lies at the edge of a bin moves to the next one; the free energy
+changes far less than its statistical error.
 
 ## Trajectory plugins
 
@@ -251,17 +315,13 @@ plugin by the extension of the file that `HISTORY` links to.
 Tested so far, all in single precision: NVIDIA GPU (Kokkos CUDA) with
 a single process; CPU (Kokkos Serial) with a single process and with
 MPI. On the same input, the results agree with those of the Fortran
-program this one was written from. Double precision, several GPUs with
-MPI, PPPM and bare Coulomb interaction have been run only in the tests
-of this repository, not on real systems. Other devices have not been
-tried.
+program this one was written from, up to the last digits (see
+"Reproducibility"). Double precision, several GPUs with MPI, PPPM and
+bare Coulomb interaction have been run only in the tests of this
+repository, not on real systems. Other devices, and processors other
+than x86-64, have not been tried.
 
 The `extensions/` variants of ERmod have not been carried over.
-
-Results are reproducible bit for bit on a CPU with one compiler and
-mathematical library. Between builds they can differ in the last
-place: an executable linked by an Intel compiler, for instance, takes
-`erf` and `erfc` from Intel's library instead of the system's.
 
 ## Differences from ERmod
 
