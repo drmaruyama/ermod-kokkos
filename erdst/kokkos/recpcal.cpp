@@ -40,6 +40,7 @@
 #include "ermod_kokkos.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -55,6 +56,12 @@ using complex_t = Kokkos::complex<real_t>;
 
 // x modulo m, in 0 .. m-1 also for negative x (Fortran's modulo)
 KOKKOS_INLINE_FUNCTION int wrap(const int x, const int m) {
+  // x is the index of a grid point minus less than the spline order:
+  // within one cell length of 0 .. m-1 in practice, where no division
+  // is needed. The division, done for every grid point a site touches,
+  // took longer than the arithmetic done with that point.
+  const int y = (x < 0) ? x + m : x;
+  if (y >= 0 && y < m) return y;
   const int r = x % m;
   return r < 0 ? r + m : r;
 }
@@ -107,6 +114,21 @@ struct GridSize {
   int ms1, ms2, ms3;  // grid points along the three axes
 };
 
+#if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
+#define ERMOD_RECP_RESTRICT __restrict
+#else
+#define ERMOD_RECP_RESTRICT
+#endif
+
+// How the energies are gathered: 0 = as suits the execution space,
+// 1 = the kernel of gather_energy, 2 and 3 = the two ways for a single
+// thread below (Kokkos Serial only; elsewhere the kernel). 1 to 3 are
+// for the tests.
+int& gather_method() {
+  static int method = 0;
+  return method;
+}
+
 #if defined(KOKKOS_ENABLE_SERIAL)
 // gather_energy for a single thread on the host (Kokkos Serial).
 //
@@ -122,7 +144,22 @@ struct GridSize {
 //
 // Every sum has the terms, and the order, of the kernel below, so the
 // energies are the same to the last bit.
-void gather_energy_serial(const GridSize& g, const int maxdst, const int slvmax, const int* sltlist,
+//
+// There are two ways. The first (gather_energy_narrow) takes up to 16
+// slots at a time, with a loop over the slots of the block for every
+// grid point; it is the way for a few slots (the solution system).
+// The second (gather_energy_wide), for 16 slots and more:
+//   - blocks of 32 or 16 slots, filled up with empty grids, and the
+//     sums kept in vector registers by a kernel written for that
+//     number of slots (gather_molecule);
+//   - the solvent molecules are taken in the order of their place on
+//     the grid and not of their numbers. A molecule touches the grid
+//     points around it only, so its neighbour in space finds most of
+//     what it needs in the cache of the processor, while its
+//     neighbour in number is anywhere in the cell. The sum of a
+//     molecule does not depend on when it is formed.
+
+void gather_energy_narrow(const GridSize& g, const int maxdst, const int slvmax, const int* sltlist,
                           const int* tagpt, const int* mol_begin_index, const int* numsite,
                           const int* slvtag, const real_t* charge, const real_t* splslv,
                           const int* grdslv, const real_t* cnvslt, real_t* uvengy) {
@@ -192,6 +229,143 @@ void gather_energy_serial(const GridSize& g, const int maxdst, const int slvmax,
     }
   }
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#define ERMOD_RECP_WIDE 1
+// Numbers side by side, as many as a vector register holds (vector
+// type of GCC and Clang): registers of 32 bytes with AVX, of 16
+// without. A wider type than the registers is split by the compiler
+// into code that is slower than the loop over the slots.
+#if defined(__AVX__)
+constexpr int lane_bytes = 32;
+#else
+constexpr int lane_bytes = 16;
+#endif
+constexpr int lane_count = lane_bytes / static_cast<int>(sizeof(real_t));
+typedef real_t lanes __attribute__((vector_size(lane_bytes)));
+
+// The sums of one solvent molecule of stmax sites for the "Width"
+// slots of a block (16 or 32): the grid points of the molecule,
+// in the order of the kernel, each added to all the sums at once.
+// charge, splslv (splodr, 3, site) and grdslv (3, site) start at the
+// first site of the molecule; woven is the block.
+template <int Width>
+inline void gather_molecule(const int splodr, const int ms1, const int ms2, const int ms3, const int stmax,
+                            const real_t* ERMOD_RECP_RESTRICT charge, const real_t* ERMOD_RECP_RESTRICT splslv,
+                            const int* ERMOD_RECP_RESTRICT grdslv, const real_t* ERMOD_RECP_RESTRICT woven,
+                            real_t* ERMOD_RECP_RESTRICT sums) {
+  constexpr int nv = Width / lane_count;
+  static_assert(Width % lane_count == 0);
+  lanes acc[nv];
+  for (int v = 0; v < nv; ++v) acc[v] = lanes{};
+  for (int sid = 0; sid < stmax; ++sid) {
+    const real_t* const spl = splslv + static_cast<std::size_t>(splodr) * 3 * sid;
+    const int* const grd = grdslv + 3 * sid;
+    const real_t chr = charge[sid];
+    for (int cg3 = 0; cg3 < splodr; ++cg3) {
+      const real_t fac1 = chr * spl[cg3 + 2 * splodr];
+      const int rc3 = wrap(grd[2] - cg3, ms3);
+      for (int cg2 = 0; cg2 < splodr; ++cg2) {
+        const real_t fac2 = fac1 * spl[cg2 + splodr];
+        const int rc2 = wrap(grd[1] - cg2, ms2);
+        const std::size_t row = static_cast<std::size_t>(ms1) * (rc2 + static_cast<std::size_t>(ms2) * rc3);
+        for (int cg1 = 0; cg1 < splodr; ++cg1) {
+          const real_t fac3 = fac2 * spl[cg1];
+          const int rc1 = wrap(grd[0] - cg1, ms1);
+          const real_t* const pot = woven + (row + rc1) * Width;
+          for (int v = 0; v < nv; ++v) {
+            lanes p;
+            std::memcpy(&p, pot + lane_count * v, sizeof(p));
+            acc[v] = acc[v] + fac3 * p;
+          }
+        }
+      }
+    }
+  }
+  std::memcpy(sums, acc, sizeof(acc));
+}
+
+void gather_energy_wide(const GridSize& g, const int maxdst, const int slvmax, const int* sltlist,
+                        const int* tagpt, const int* mol_begin_index, const int* numsite,
+                        const int* slvtag, const real_t* charge, const real_t* splslv,
+                        const int* grdslv, const real_t* cnvslt, real_t* uvengy) {
+  const bool use_lists = (tagpt != nullptr);
+  const int splodr = g.splodr, ms1 = g.ms1, ms2 = g.ms2, ms3 = g.ms3;
+  const std::size_t ngrid = static_cast<std::size_t>(ms1) * ms2 * ms3;
+
+  // slots per block: 32, or 16 for a large grid (measured: faster
+  // there, the block being smaller)
+  constexpr int max_width = 32;
+  const int full_width = (ngrid * max_width * sizeof(real_t) > (std::size_t(16) << 20)) ? 16 : max_width;
+
+  static std::vector<real_t> woven_store;  // kept between calls
+  if (woven_store.size() < ngrid * full_width) woven_store.resize(ngrid * full_width);
+  real_t* const woven = woven_store.data();
+
+  // the solvent molecules in the order of the grid point of their
+  // first site (those of equal place in the order of their numbers)
+  static std::vector<int> order;
+  static std::vector<std::int64_t> place;
+  order.resize(static_cast<std::size_t>(slvmax));
+  place.resize(static_cast<std::size_t>(slvmax));
+  for (int k = 0; k < slvmax; ++k) {
+    const int i = use_lists ? tagpt[k] : k + 1;
+    const int* const grd = grdslv + 3 * static_cast<std::size_t>(slvtag[i - 1] - 1);
+    order[k] = k;
+    place[k] = (numsite[i - 1] > 0)
+                   ? (static_cast<std::int64_t>(wrap(grd[2], ms3)) * ms2 + wrap(grd[1], ms2)) * ms1 + wrap(grd[0], ms1)
+                   : -1;
+  }
+  std::stable_sort(order.begin(), order.end(), [&](const int a, const int b) { return place[a] < place[b]; });
+
+  for (int first = 0; first < maxdst; first += full_width) {
+    const int nslot = std::min(full_width, maxdst - first);
+    const int width = (nslot <= 16) ? 16 : full_width;  // of this block
+    const real_t* const block = cnvslt + ngrid * first;
+    for (std::size_t q = 0; q < ngrid; ++q) {
+      real_t* const dst = woven + q * width;
+      for (int b = 0; b < nslot; ++b) dst[b] = block[q + ngrid * b];
+      for (int b = nslot; b < width; ++b) dst[b] = 0;
+    }
+
+    for (int at = 0; at < slvmax; ++at) {
+      const int k = order[at];
+      const int i = use_lists ? tagpt[k] : k + 1;
+      const int svi = slvtag[i - 1];  // validated by the caller
+      const int stmax = numsite[i - 1];
+      const int ati0 = mol_begin_index[i - 1] - 1;
+      const real_t* const spl = splslv + static_cast<std::size_t>(splodr) * 3 * static_cast<std::size_t>(svi - 1);
+      const int* const grd = grdslv + 3 * static_cast<std::size_t>(svi - 1);
+      real_t pairep[max_width];
+      if (width == 16)
+        gather_molecule<16>(splodr, ms1, ms2, ms3, stmax, charge + ati0, spl, grd, woven, pairep);
+      else
+        gather_molecule<32>(splodr, ms1, ms2, ms3, stmax, charge + ati0, spl, grd, woven, pairep);
+      for (int b = 0; b < nslot; ++b) {
+        const int cnt = first + b;
+        if (use_lists && i == sltlist[cnt]) continue;
+        real_t& uv = uvengy[k + static_cast<std::size_t>(slvmax) * cnt];
+        uv = uv + pairep[b];
+      }
+    }
+  }
+}
+#endif
+
+void gather_energy_serial(const GridSize& g, const int maxdst, const int slvmax, const int* sltlist,
+                          const int* tagpt, const int* mol_begin_index, const int* numsite,
+                          const int* slvtag, const real_t* charge, const real_t* splslv,
+                          const int* grdslv, const real_t* cnvslt, real_t* uvengy) {
+#if defined(ERMOD_RECP_WIDE)
+  if ((gather_method() == 0 && maxdst >= 16) || gather_method() == 3) {
+    gather_energy_wide(g, maxdst, slvmax, sltlist, tagpt, mol_begin_index, numsite, slvtag, charge, splslv, grdslv,
+                       cnvslt, uvengy);
+    return;
+  }
+#endif
+  gather_energy_narrow(g, maxdst, slvmax, sltlist, tagpt, mol_begin_index, numsite, slvtag, charge, splslv, grdslv,
+                       cnvslt, uvengy);
+}
 #endif
 
 // Energy of the solvent sites in the potential grids; one thread per
@@ -214,7 +388,7 @@ void gather_energy(const char* label, const GridSize& g, const int maxdst,
 
 #if defined(KOKKOS_ENABLE_SERIAL)
   // one thread on the host: the arrays are ordinary memory
-  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial>) {
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && gather_method() != 1) {
     gather_energy_serial(g, maxdst, slvmax, sltlist_p, tagpt_p, mol_begin_index_p, numsite_p, slvtag_p,
                          charge_p, splslv_p, grdslv_p, cnvslt_p, uvengy_p);
     return;
@@ -615,6 +789,9 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   // ---- 5. back to real space
   ermod_fft_batch_c2r(plans, rcp_p, grids_p);
 }
+
+// for the tests: how the energies are gathered (see gather_method)
+void ermod_recpcal_set_gather(int method) { gather_method() = method; }
 
 // recpcal_energy_soln: for cnt = 1..maxdst and k = 1..slvmax, adds to
 // uvengy(k, cnt) the energy of solvent molecule tagpt(k) in the

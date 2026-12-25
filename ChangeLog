@@ -35,7 +35,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     or 4 pairs at once, with the same values.
     * CPU (Kokkos Serial): the reciprocal-space energies with the
     solvent molecules are worked out for several solute configurations
-    (insertions) side by side. The values are the same.
+    (insertions) side by side, 32 at a time with the sums kept in
+    vector registers, and the solvent molecules are taken in the order
+    of their place on the grid. The values are the same.
+    * Reciprocal space: no integer division for every grid point a
+    site touches.
     * The self-energy and Green-function steps of the reciprocal-space
     part no longer work out three grid indices per grid point. The
     values are the same.

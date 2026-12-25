@@ -27,6 +27,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -56,6 +57,7 @@ void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3, int maxdst
                                const int* mol_begin_index, const int* numsite,
                                const int* slvtag, const R* charge, const R* splslv,
                                const int* grdslv, const R* cnvslt, R* uvengy);
+void ermod_recpcal_set_gather(int method);
 }
 
 namespace {
@@ -272,6 +274,95 @@ int main(int argc, char** argv) {
                     refs ? "refs" : "soln", ms1, ms2, ms3, max_self, diff_self, nonzero, max_uv, diff_uv,
                     spare_intact ? "intact" : "CHANGED", ok ? "ok" : "FAIL");
       }
+    // ---- the ways to gather the energies (ermod_recpcal_set_gather):
+    // the kernel (1), and with Kokkos Serial the two ways for a single
+    // thread, for few (2) and for many slots (3); 0 is the way chosen
+    // for this execution space. Sites outside the range 0 .. m-1 of
+    // the grid indices are among them, and molecules that are solutes.
+    //
+    // The same terms in the same order everywhere. The two ways for a
+    // single thread must agree to the last bit. The kernel agrees with
+    // them unless the compiler fuses the multiplication and the
+    // addition of a term in one and not in the other, which GCC 13
+    // does when it tunes for some processors (it avoids the fused
+    // instruction in a chain of additions of single numbers): that is
+    // reported, not counted as a failure.
+    {
+      std::mt19937 rng(424242);
+      std::uniform_real_distribution<double> U(0, 1);
+      int cases = 0, differ = 0, kernel_differs = 0;
+      for (int shape = 0; shape < 2; ++shape) {
+        const int splodr = (shape == 0) ? 4 : 5;
+        const int ms1 = (shape == 0) ? 11 : 9, ms2 = (shape == 0) ? 9 : 14, ms3 = (shape == 0) ? 13 : 10;
+        const int ngrid = ms1 * ms2 * ms3;
+        const int nummol = 83, nsite = 3, numatm = nummol * nsite, nsplsite = numatm;
+        std::vector<int> mbi(nummol + 1), numsite(nummol, nsite), slvtag(nummol), grdslv(3 * nsplsite);
+        for (int i = 0; i <= nummol; ++i) mbi[i] = 1 + nsite * i;
+        for (int i = 0; i < nummol; ++i) slvtag[i] = 1 + nsite * i;
+        numsite[5] = 2;  // a molecule with fewer sites
+        std::vector<R> charge(numatm), splslv(std::size_t(splodr) * 3 * nsplsite);
+        for (auto& v : charge) v = R(U(rng) - 0.5);
+        for (auto& v : splslv) v = R(U(rng));
+        for (int q = 0; q < nsplsite; ++q) {
+          grdslv[3 * q] = int(U(rng) * ms1);
+          grdslv[3 * q + 1] = int(U(rng) * ms2);
+          grdslv[3 * q + 2] = int(U(rng) * ms3);
+        }
+        grdslv[3 * 7] = ms1 + 2;  // beyond the cell on either side
+        grdslv[3 * 9 + 1] = -3;
+        for (const int maxdst : {1, 7, 16, 23, 37, 70}) {
+          std::vector<R> cnvslt(std::size_t(ngrid) * maxdst), start(std::size_t(nummol) * maxdst);
+          for (auto& v : cnvslt) v = R(U(rng) - 0.5);
+          for (auto& v : start) v = R(U(rng) - 0.5);
+          std::vector<int> sltlist(maxdst), tagpt;
+          for (int c = 0; c < maxdst; ++c) sltlist[c] = 1 + (c * 5) % nummol;
+          for (int i = 0; i < nummol; i += 1 + (i % 4 == 0)) tagpt.push_back(i + 1);
+          const int slvmax = int(tagpt.size());
+          auto d_sltlist = to_device("sltlist", sltlist);
+          auto d_tagpt = to_device("tagpt", tagpt);
+          auto d_mbi = to_device("mol_begin_index", mbi);
+          auto d_numsite = to_device("numsite", numsite);
+          auto d_slvtag = to_device("slvtag", slvtag);
+          auto d_charge = to_device("charge", charge);
+          auto d_splslv = to_device("splslv", splslv);
+          auto d_grdslv = to_device("grdslv", grdslv);
+          auto d_cnvslt = to_device("cnvslt", cnvslt);
+          for (int refs = 0; refs < 2; ++refs) {
+            const std::size_t count = std::size_t(refs ? nummol : slvmax) * maxdst;
+            std::vector<R> result[4];
+            for (int method = 0; method < 4; ++method) {
+              std::vector<R> uv(start.begin(), start.begin() + static_cast<std::ptrdiff_t>(count));
+              auto d_uv = to_device("uvengy", uv);
+              ermod_recpcal_set_gather(method);
+              if (refs)
+                ermod_recpcal_energy_refs(splodr, ms1, ms2, ms3, maxdst, nummol, nummol, numatm, nsplsite, d_mbi.data(),
+                                          d_numsite.data(), d_slvtag.data(), d_charge.data(), d_splslv.data(),
+                                          d_grdslv.data(), d_cnvslt.data(), d_uv.data());
+              else
+                ermod_recpcal_energy_soln(splodr, ms1, ms2, ms3, maxdst, slvmax, nummol, numatm, nsplsite,
+                                          d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
+                                          d_slvtag.data(), d_charge.data(), d_splslv.data(), d_grdslv.data(),
+                                          d_cnvslt.data(), d_uv.data());
+              ermod_recpcal_set_gather(0);
+              result[method].resize(count);
+              Kokkos::deep_copy(ermod::FortranView<R*>(result[method].data(), count), d_uv);
+            }
+            ++cases;
+            for (int method = 2; method < 4; ++method)
+              if (std::memcmp(result[0].data(), result[method].data(), count * sizeof(R)) != 0) {
+                ++differ;
+                break;
+              }
+            if (std::memcmp(result[0].data(), result[1].data(), count * sizeof(R)) != 0) ++kernel_differs;
+          }
+        }
+      }
+      std::printf("energies gathered in the ways for one thread, %d cases: bits differ in %d  %s\n", cases, differ,
+                  differ == 0 ? "ok" : "FAIL");
+      std::printf("  (the kernel and the way chosen here: bits differ in %d)\n", kernel_differs);
+      if (differ != 0) ++nfail;
+    }
+
     // plans and scratch arrays hold device memory
     ermod::recpcal_release();
     ermod::fft_destroy_all();
