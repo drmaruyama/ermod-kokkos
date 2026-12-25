@@ -279,12 +279,15 @@ struct PairLayout {
 //     function are worked out for all of them by one loop without
 //     calls or branches, which the compiler turns into vector
 //     instructions;
-//   - the error function is called for the pairs within the cutoff of
-//     the Coulomb term, one by one, the same function as before;
+//   - the error function is worked out: ermod::erf_single for all the
+//     pairs, several at once (single precision, see erf_single.hpp),
+//     or the function of the C library for the pairs within the cutoff
+//     of the Coulomb term, one by one (see library_erf);
 //   - the Coulomb term is finished, again for all pairs at once.
-// Every pair goes through the operations of ermod::pair_energy, so the
-// energies are the same to the last bit; they are then added in the
-// order of the kernel below. A pair in the switching range of the
+// Every pair goes through the operations of ermod::pair_energy, so
+// with the error function of the C library the energies are the same
+// to the last bit; they are then added in the order of the kernel
+// below. A pair in the switching range of the
 // Lennard-Jones term is handed to ermod::pair_energy itself.
 //
 // For the potential-switch forms of the Lennard-Jones term and a
@@ -296,10 +299,10 @@ struct PairLayout {
 #define ERMOD_RESTRICT
 #endif
 
-// Which error function the batches use: 0 = ermod::erf_single, which
-// the compiler works out for several pairs at once (single precision
-// only), 1 = that of the C library, pair by pair, as ermod::pair_energy
-// does. The two differ in the last place for a few arguments in a
+// Which error function the batches use: 0 = ermod::erf_single, for
+// several pairs at once where the processor has the instructions
+// (single precision only), 1 = that of the C library, pair by pair, as
+// ermod::pair_energy does. The two differ in the last place for a few arguments in a
 // hundred. The environment variable ERMOD_LIBM_ERF (anything but 0)
 // asks for the library: the results are then those of the kernel
 // below to the last bit.
@@ -312,12 +315,51 @@ int& library_erf() {
   return choice;
 }
 
+// The arrays of the picked sites are filled up to a multiple of this
+// (see site_lanes): with AVX the number of single-precision elements
+// the compiler takes at once. Without, filling up was measured to gain
+// nothing.
+#if defined(__AVX__)
+constexpr int fill_unit = 8;
+#else
+constexpr int fill_unit = 1;
+#endif
+
+// out[j] = ermod::erf_single(arg[j]) for j < n, the arrays holding
+// "whole" elements, n rounded up to a multiple of fill_unit:
+// several arguments at once over all of them where the processor has
+// the instructions, else one by one for those that count. Single
+// precision only (see library_erf); the second form is there for the
+// code to compile in double precision.
+[[maybe_unused]] inline void erf_of_all(const int n, const int whole, const float* ERMOD_RESTRICT arg,
+                                        float* ERMOD_RESTRICT out) {
+  static_assert(fill_unit % ermod::erf_single_lanes() == 0, "the arrays are filled up to multiples of fill_unit");
+  if (ermod::erf_single_lanes() > 1) {
+    ermod::erf_single_padded(whole, arg, out);
+  } else {
+    for (int j = 0; j < n; ++j) out[j] = ermod::erf_single(arg[j]);
+    for (int j = n; j < whole; ++j) out[j] = 0;
+  }
+}
+[[maybe_unused]] inline void erf_of_all(const int n, const int whole, const double* ERMOD_RESTRICT arg,
+                                        double* ERMOD_RESTRICT out) {
+  for (int j = 0; j < n; ++j) out[j] = static_cast<double>(ermod::erf_single(static_cast<float>(arg[j])));
+  for (int j = n; j < whole; ++j) out[j] = 0;
+}
+
 // lj and cl of the pairs of n sites of the solute with one site of a
 // solvent molecule. Of the solute sites: coordinates (cx, cy, cz),
 // charge (cq) and the Lennard-Jones parameters with the type of the
 // solvent site (ce, cs); of the solvent site: coordinates (xj, yj, zj)
 // and charge (qj). rst and arg are work space.
-void site_lanes(const ermod::PairParams& p, const int n, const real_t* ERMOD_RESTRICT cx,
+//
+// The arrays hold "whole" elements, n rounded up to a multiple of
+// fill_unit, those from n on being copies of a site (see the caller):
+// the loops that the compiler turns into vector instructions run over
+// all of them, so that no elements are left over to be done one by
+// one, which costs more than the few pairs worked out in vain. What lj
+// and cl hold from n on is of no meaning.
+void site_lanes(const ermod::PairParams& p, const int n, const int whole, const real_t* ERMOD_RESTRICT cx,
                 const real_t* ERMOD_RESTRICT cy, const real_t* ERMOD_RESTRICT cz,
                 const real_t* ERMOD_RESTRICT cq, const real_t* ERMOD_RESTRICT ce,
                 const real_t* ERMOD_RESTRICT cs, const real_t xj, const real_t yj, const real_t zj,
@@ -327,7 +369,7 @@ void site_lanes(const ermod::PairParams& p, const int n, const real_t* ERMOD_RES
   const real_t screen = p.screen;
   if (p.periodic != 0) {
     const real_t h1 = p.half_cell[0], h2 = p.half_cell[1], h3 = p.half_cell[2];
-    for (int j = 0; j < n; ++j) {
+    for (int j = 0; j < whole; ++j) {
       const real_t x1 = cx[j] - xj, x2 = cy[j] - yj, x3 = cz[j] - zj;
       const real_t a1 = h1 - std::fabs(h1 - std::fabs(x1));
       const real_t a2 = h2 - std::fabs(h2 - std::fabs(x2));
@@ -341,7 +383,7 @@ void site_lanes(const ermod::PairParams& p, const int n, const real_t* ERMOD_RES
       arg[j] = screen * r;
     }
   } else {
-    for (int j = 0; j < n; ++j) {
+    for (int j = 0; j < whole; ++j) {
       const real_t a1 = cx[j] - xj, a2 = cy[j] - yj, a3 = cz[j] - zj;
       const real_t dis2 = a1 * a1 + a2 * a2 + a3 * a3;
       const real_t r = std::sqrt(dis2);
@@ -357,11 +399,12 @@ void site_lanes(const ermod::PairParams& p, const int n, const real_t* ERMOD_RES
   if (library_erf() != 0) {
     // that of the C library, for the pairs within the cutoff only
     for (int j = 0; j < n; ++j) cl[j] = (rst[j] >= reelcut) ? real_t(0) : std::erf(arg[j]);
+    for (int j = n; j < whole; ++j) cl[j] = 0;
   } else {
     // for all pairs: cheaper than picking those within the cutoff
-    for (int j = 0; j < n; ++j) cl[j] = static_cast<real_t>(ermod::erf_single(static_cast<float>(arg[j])));
+    erf_of_all(n, whole, arg, cl);
   }
-  for (int j = 0; j < n; ++j) {
+  for (int j = 0; j < whole; ++j) {
     const real_t r = rst[j];
     const real_t qq = cq[j] * qj;
     const real_t c = qq * (one - cl[j]) / r;
@@ -521,7 +564,11 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
         uvcol[k] = uv;
         continue;
       }
-      for (int m = 0; m < n; ++m) {
+      // filled up to a multiple of fill_unit with the last of them
+      // (see site_lanes); the energies of these copies are not used
+      const int whole = (n + fill_unit - 1) / fill_unit * fill_unit;
+      for (int m = n; m < whole; ++m) picked[m] = picked[n - 1];
+      for (int m = 0; m < whole; ++m) {
         const int is = picked[m];
         cx[m] = sx[is];
         cy[m] = sy[is];
@@ -538,19 +585,19 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
         if (tj != tj_copied) {
           const real_t* const row_eps = type_eps.data() + nsite_padded * tj;
           const real_t* const row_sg2 = type_sg2.data() + nsite_padded * tj;
-          for (int m = 0; m < n; ++m) {
+          for (int m = 0; m < whole; ++m) {
             ce[m] = row_eps[picked[m]];
             cs[m] = row_sg2[picked[m]];
           }
           tj_copied = tj;
         }
         const real_t* const xj = sitepos + 3 * static_cast<std::size_t>(atj);
-        site_lanes(p, n, cx.data(), cy.data(), cz.data(), cq.data(), ce.data(), cs.data(), xj[0], xj[1], xj[2],
+        site_lanes(p, n, whole, cx.data(), cy.data(), cz.data(), cq.data(), ce.data(), cs.data(), xj[0], xj[1], xj[2],
                    charge[atj], lj.data(), cl.data(), rst.data(), arg.data());
         const real_t* ERMOD_RESTRICT plj = lj.data();
         const real_t* ERMOD_RESTRICT pcl = cl.data();
         real_t* ERMOD_RESTRICT ppe = pe.data();
-        for (int m = 0; m < n; ++m) ppe[m] = ppe[m] + plj[m] + pcl[m];
+        for (int m = 0; m < whole; ++m) ppe[m] = ppe[m] + plj[m] + pcl[m];
       }
       for (int m = 0; m < n; ++m) uv = uv + pe[m];
       uvcol[k] = uv;

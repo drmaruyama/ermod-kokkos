@@ -76,6 +76,7 @@ cmake -B build-serial \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=g++ \
   -DKokkos_ENABLE_SERIAL=ON \
+  -DKokkos_ARCH_NATIVE=ON \
   -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-serial
 cmake --build build-serial -j
 cmake --install build-serial
@@ -84,6 +85,17 @@ cmake --install build-serial
 Enable the Serial backend only on the host side. `erdst` uses one
 process per core, not threads; and with a threaded host backend
 Kokkos-FFT asks for the threaded FFTW libraries as well.
+
+`Kokkos_ARCH_NATIVE=ON` lets the compiler use every instruction of
+the processor of the machine Kokkos is built on (AVX2, AVX-512, fused
+multiply-add), in Kokkos and in the programs built with it, `erdst`
+among them. The real-space part of `erdst` is several times faster
+with these instructions than without. The programs then run only on
+processors that have them: for a cluster whose nodes differ from the
+machine of the build, name the processor of the nodes instead (for
+example `-DKokkos_ARCH_ZEN3=ON` or `-DKokkos_ARCH_SKX=ON`; the Kokkos
+documentation lists the names). The last digits of the results depend
+on this choice, as they do on the compiler.
 
 ### 2. Kokkos-FFT
 
@@ -187,9 +199,12 @@ mpirun -np 8 erdst         # eight processes
   several processes, the mean over the processes and the largest value
   among them.
 - On a CPU (Kokkos Serial, single precision) the error function of
-  the Coulomb term in real space is worked out by `erdst` itself, in a
-  form the compiler can vectorize, and no longer by the C library. The
-  two agree to within the last place of single precision. With the
+  the Coulomb term in real space is worked out by `erdst` itself and
+  no longer by the C library: for 8 or 4 pairs at once where the
+  compiler may use AVX-512 or AVX2 (as with `Kokkos_ARCH_NATIVE` on
+  such a processor), else pair by pair, with the same values. These
+  values and those of the C library agree to within the last place of
+  single precision. With the
   environment variable `ERMOD_LIBM_ERF` set (to anything but `0`) the
   function of the C library is used; the run is slower and its results
   are those of earlier versions to the last digit.

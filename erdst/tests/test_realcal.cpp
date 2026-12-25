@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "erf_single.hpp"
 #include "pair_energy.hpp"
 
 using R = ermod::real_t;
@@ -516,6 +517,36 @@ int main(int argc, char** argv) {
       }
     ermod::realcal_release();
     std::printf("real=%zu bytes\n", sizeof(R));
+  }
+  // The error function of the batches: its form for several arguments
+  // against its form for one, with the compiler flags of the kernels.
+  // Which form the kernels use depends on the instructions the
+  // compiler may use, so the line also tells whether this build has
+  // the fast one.
+  {
+    std::vector<float> arg, out;
+    long differ = 0, count = 0;
+    for (int length = 1; length <= 3000; length += 53) {
+      arg.resize(static_cast<std::size_t>(length));
+      out.resize(arg.size());
+      for (int j = 0; j < length; ++j)
+        arg[static_cast<std::size_t>(j)] = static_cast<float>(4.5 * (static_cast<double>(count + j) + 0.61) / 90000.0);
+      ermod::erf_single(length, arg.data(), out.data());
+      // and the form for arrays with room to spare
+      std::vector<float> wide_arg(arg.size() + 8, 0.5f), wide_out(arg.size() + 8, 0.0f);
+      std::memcpy(wide_arg.data(), arg.data(), arg.size() * sizeof(float));
+      ermod::erf_single_padded(length, wide_arg.data(), wide_out.data());
+      for (int j = 0; j < length; ++j) {
+        const float one = ermod::erf_single(arg[static_cast<std::size_t>(j)]);
+        if (std::memcmp(&one, &out[static_cast<std::size_t>(j)], sizeof(float)) != 0) ++differ;
+        if (std::memcmp(&one, &wide_out[static_cast<std::size_t>(j)], sizeof(float)) != 0) ++differ;
+      }
+      count += length;
+    }
+    const bool ok = (differ == 0);
+    std::printf("erf_single, %d at once: %ld of %ld values differ from one at a time  %s\n", ermod::erf_single_lanes(),
+                differ, count, ok ? "ok" : "FAIL");
+    if (!ok) ++nfail;
   }
   Kokkos::finalize();
   if (nfail)

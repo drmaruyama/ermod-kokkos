@@ -151,6 +151,28 @@ int main() {
                 worst, not_nearest, count, worst_relative);
     expect(ok, "erf_single");
   }
+  // the form for several arguments: the same values to the last bit
+  // (with the flags of this program; test_realcal does the same with
+  // those of the kernels)
+  {
+    std::vector<float> arg, out;
+    long differ = 0, count = 0;
+    for (int length = 1; length <= 1000; length += 37) {
+      arg.resize(static_cast<std::size_t>(length));
+      out.resize(arg.size());
+      for (int j = 0; j < length; ++j)
+        arg[static_cast<std::size_t>(j)] = static_cast<float>(4.5 * (static_cast<double>(count + j) + 0.61) / 14000.0);
+      ermod::erf_single(length, arg.data(), out.data());
+      for (int j = 0; j < length; ++j) {
+        const float one = ermod::erf_single(arg[static_cast<std::size_t>(j)]);
+        if (std::memcmp(&one, &out[static_cast<std::size_t>(j)], sizeof(float)) != 0) ++differ;
+      }
+      count += length;
+    }
+    std::printf("erf_single, %d at once: %ld of %ld values differ from one at a time\n", ermod::erf_single_lanes(), differ,
+                count);
+    expect(differ == 0, "erf_single, several arguments");
+  }
 
   // ------------------------------------------------------------ random
   // Known answers. The first two sets are the published test vectors of

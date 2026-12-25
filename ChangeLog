@@ -27,6 +27,8 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     arguments in a hundred. Results change in the last digits.
     Environment variable ERMOD_LIBM_ERF: the function of the C library
     as before, for results identical to those of earlier versions.
+    Where the compiler may use AVX-512 or AVX2, it is worked out for 8
+    or 4 pairs at once, with the same values.
     * CPU (Kokkos Serial): the reciprocal-space energies with the
     solvent molecules are worked out for several solute configurations
     (insertions) side by side. The values are the same.
