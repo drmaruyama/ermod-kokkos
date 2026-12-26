@@ -203,7 +203,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_TIMING` | set: at its end the program prints the wall-clock time of each phase of the calculation (reading, insertion, real space, reciprocal space, accumulation, output, ...); with several processes, the mean over the processes and the largest value among them |
 | `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
 | `ERMOD_LIBM_ERF` | set: on a CPU, the error function of the C library in real space; slower (see below) |
-| `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster, for more memory on the device (see "Performance") |
+| `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster for a large solute, for more memory on the device; same results (see below) |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
 ### The error function on a CPU
@@ -258,6 +258,40 @@ holds the two directories of the `erdst` runs, `soln/` and `refs/`, and
 the file `parameters_fe`; `parameters_fe.example` is an example of
 that file.
 
+### The list of sites on a GPU
+
+On a GPU the real-space part first lists the pairs of a solute
+configuration and a solvent molecule that are within reach of each
+other, and then gives one thread to each listed pair. With
+
+    export ERMOD_SITE_LIST=1
+
+it also lists, for every such pair, the sites of the solute within
+reach of the solvent molecule, and gives one thread to each listed
+site. The threads then all have the same amount of work, which is
+what a GPU does fastest.
+
+- The results are the same, to the last digit: the variable can be
+  set or not from one run to the next, and for the solution and the
+  reference solvent independently.
+- It needs memory on the device: 12 bytes for every listed site, on
+  top of the 6 bytes per pair of a solute configuration and a solvent
+  molecule that the list of pairs takes. A step (the insertions of one
+  frame) that would list more than 96 million sites, about 1.2 GB, is
+  done without the list of sites, silently.
+- What it saves depends on the solute. Measured on one GPU:
+
+  | Solute, in water | Run | Real-space part, without / with | Memory of the lists, without / with |
+  |---|---|---|---|
+  | 272 sites (Trp-cage), 10000 molecules | reference solvent, 200 insertions a frame | 0.35 s / 0.26 s | 12 MB / 0.3 GB |
+  | the same | solution | 0.07 s / 0.06 s | |
+  | 12 sites (benzene), 3000 molecules | reference solvent | 0.005 s / 0.005 s | |
+
+  So it is worth setting for a large solute in the reference solvent
+  when the device has the memory to spare, and makes no difference
+  for a small one.
+- On a CPU (Kokkos Serial) the variable has no effect.
+
 ## Performance
 
 On a CPU most of the time goes into loops that the compiler turns into
@@ -295,18 +329,8 @@ Without `ERMOD_FAST_ERF` the real-space part takes 40 s instead of
 34 s. See "When to use `ERMOD_FAST_ERF`" above for what the variable
 changes and how to check it.
 
-On a GPU the real-space part first lists the pairs of a solute
-configuration and a solvent molecule that are within reach of each
-other, and then gives one thread to each listed pair. With the
-environment variable `ERMOD_SITE_LIST` set it also lists, for every
-such pair, the sites of the solute within reach, and gives one thread
-to each listed site. The results are the same, to the last digit. In
-the example the real-space part took 0.35 s without the variable and
-0.26 s with it, of the 4.2 s. The list of sites takes 12 bytes of
-device memory for every listed site, 0.3 GB in the example (22
-million listed sites for the 200 insertions of a frame); the list of
-pairs takes 12 MB. A step that would list more than 96 million sites
-is done without the list of sites.
+On the GPU the real-space part takes 0.35 s of the 4.2 s, and 0.26 s
+with `ERMOD_SITE_LIST`; see "The list of sites on a GPU" above.
 
 ## Reproducibility
 
