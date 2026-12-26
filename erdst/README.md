@@ -48,7 +48,7 @@ many threads.
 |---|---|---|
 | Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site |
 | Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, one thread per grid plane |
-| Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | the kernel, one thread per molecule and configuration |
+| Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | `gather_energy_woven`: the grids of 16 configurations woven into one array, one thread per molecule and 16 configurations (fewer than 16: the kernel, one thread per molecule and configuration) |
 | Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by pairs of bins |
 | Bins of the energies (`kokkos/engproc.cpp`) | found on the host | found by a kernel |
 
@@ -78,6 +78,16 @@ Rules these forms follow, learned the hard way:
   Sorting the solvent molecules into cells to make that list was tried
   as well and brought nothing: testing every pair of molecules is a
   small part of the time.
+- On a GPU, too, a thread should use all of what it fetches and work
+  out once what several results share. The reciprocal-space energies
+  became 3.5 times faster when one thread took a molecule and 16
+  solute configurations, with the 16 grids woven into one array, in
+  place of one thread per molecule and configuration
+  (`gather_energy_woven`).
+- On a GPU the remainder (`%`) stays in the kernels that bring a grid
+  index into the cell. Both forms without division that were tried,
+  one with a branch and one without, were slower there, by a third
+  and by a half; on a CPU it is the other way round.
 - A product and a sum may be fused into one operation by the compiler
   where the processor has it, and compilers differ in where they do so
   (GCC 13 decides differently from GCC 11, and differently for the

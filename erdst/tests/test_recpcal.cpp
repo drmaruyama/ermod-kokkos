@@ -58,7 +58,6 @@ void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3, int maxdst
                                const int* slvtag, const R* charge, const R* splslv,
                                const int* grdslv, const R* cnvslt, R* uvengy);
 void ermod_recpcal_set_gather(int method);
-void ermod_recpcal_set_trial(int way);
 void ermod_recpcal_set_spread(int method);
 }
 
@@ -305,9 +304,10 @@ int main(int argc, char** argv) {
     if (spread_differ != 0) ++nfail;
 
     // ---- the ways to gather the energies (ermod_recpcal_set_gather):
-    // the kernel (1), and with Kokkos Serial the two ways for a single
-    // thread, for few (2) and for many slots (3); 0 is the way chosen
-    // for this execution space. Sites outside the range 0 .. m-1 of
+    // the kernel with one thread per slot and molecule (1), with
+    // Kokkos Serial the two ways for a single thread, for few (2) and
+    // for many slots (3), and the kernel with the slots woven 16 at a
+    // time (4); 0 is the way chosen for this execution space. Sites outside the range 0 .. m-1 of
     // the grid indices are among them, and molecules that are solutes.
     //
     // The same terms in the same order everywhere. The two ways for a
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
       std::mt19937 rng(424242);
       std::uniform_real_distribution<double> U(0, 1);
       int cases = 0, differ = 0, kernel_differs = 0;
-      int trial_cases = 0, trial_differ[6] = {0, 0, 0, 0, 0, 0}, trial_wrong = 0;
+      int woven_cases = 0, woven_differ = 0, woven_wrong = 0;
       for (int shape = 0; shape < 2; ++shape) {
         const int splodr = (shape == 0) ? 4 : 5;
         const int ms1 = (shape == 0) ? 11 : 9, ms2 = (shape == 0) ? 9 : 14, ms3 = (shape == 0) ? 13 : 10;
@@ -360,8 +360,8 @@ int main(int argc, char** argv) {
           auto d_cnvslt = to_device("cnvslt", cnvslt);
           for (int refs = 0; refs < 2; ++refs) {
             const std::size_t count = std::size_t(refs ? nummol : slvmax) * maxdst;
-            std::vector<R> result[4];
-            for (int method = 0; method < 4; ++method) {
+            std::vector<R> result[5];
+            for (int method = 0; method < 5; ++method) {
               std::vector<R> uv(start.begin(), start.begin() + static_cast<std::ptrdiff_t>(count));
               auto d_uv = to_device("uvengy", uv);
               ermod_recpcal_set_gather(method);
@@ -385,34 +385,18 @@ int main(int argc, char** argv) {
                 break;
               }
             if (std::memcmp(result[0].data(), result[1].data(), count * sizeof(R)) != 0) ++kernel_differs;
-            // the trial forms of the kernel (ERMOD_RECP_TRIAL) against the kernel
-            for (int way = 1; way <= 5; ++way) {
-              std::vector<R> uv(start.begin(), start.begin() + static_cast<std::ptrdiff_t>(count));
-              auto d_uv = to_device("uvengy", uv);
-              ermod_recpcal_set_trial(way);
-              if (refs)
-                ermod_recpcal_energy_refs(splodr, ms1, ms2, ms3, maxdst, nummol, nummol, numatm, nsplsite, d_mbi.data(),
-                                          d_numsite.data(), d_slvtag.data(), d_charge.data(), d_splslv.data(),
-                                          d_grdslv.data(), d_cnvslt.data(), d_uv.data());
-              else
-                ermod_recpcal_energy_soln(splodr, ms1, ms2, ms3, maxdst, slvmax, nummol, numatm, nsplsite,
-                                          d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
-                                          d_slvtag.data(), d_charge.data(), d_splslv.data(), d_grdslv.data(),
-                                          d_cnvslt.data(), d_uv.data());
-              ermod_recpcal_set_trial(0);
-              std::vector<R> got(count);
-              Kokkos::deep_copy(ermod::FortranView<R*>(got.data(), count), d_uv);
-              ++trial_cases;
-              if (std::memcmp(result[1].data(), got.data(), count * sizeof(R)) != 0) {
-                ++trial_differ[way];
-                // the last bits (a multiplication and an addition
-                // fused in one form and not in the other), or more
-                for (std::size_t q = 0; q < count; ++q)
-                  if (!(std::fabs(double(got[q]) - double(result[1][q])) <= 1e-4 * (1.0 + std::fabs(double(result[1][q]))))) {
-                    ++trial_wrong;
-                    break;
-                  }
-              }
+            // the slots woven 16 at a time against the kernel: the
+            // same bits, or their last ones if the compiler fuses the
+            // multiplication and addition in one and not in the other
+            ++woven_cases;
+            if (std::memcmp(result[1].data(), result[4].data(), count * sizeof(R)) != 0) {
+              ++woven_differ;
+              for (std::size_t q = 0; q < count; ++q)
+                if (!(std::fabs(double(result[4][q]) - double(result[1][q])) <=
+                      1e-4 * (1.0 + std::fabs(double(result[1][q]))))) {
+                  ++woven_wrong;
+                  break;
+                }
             }
           }
         }
@@ -421,12 +405,10 @@ int main(int argc, char** argv) {
                   differ == 0 ? "ok" : "FAIL");
       std::printf("  (the kernel and the way chosen here: bits differ in %d)\n", kernel_differs);
       if (differ != 0) ++nfail;
-      std::printf("energies gathered by the trial forms of the kernel, %d cases each: bits differ from the kernel in "
-                  "%d, %d, %d, %d, %d (forms 1 to 5); more than the last bits in %d  %s\n",
-                  trial_cases / 5, trial_differ[1], trial_differ[2], trial_differ[3], trial_differ[4], trial_differ[5],
-                  trial_wrong,
-                  trial_wrong == 0 ? "ok" : "FAIL");
-      if (trial_wrong != 0) ++nfail;
+      std::printf("energies gathered with the slots woven 16 at a time, %d cases: bits differ from the kernel in %d, "
+                  "more than the last bits in %d  %s\n",
+                  woven_cases, woven_differ, woven_wrong, woven_wrong == 0 ? "ok" : "FAIL");
+      if (woven_wrong != 0) ++nfail;
     }
 
     // plans and scratch arrays hold device memory

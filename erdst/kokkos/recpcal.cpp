@@ -43,8 +43,6 @@
 #include <cstring>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -68,7 +66,7 @@ KOKKOS_INLINE_FUNCTION int wrap(const int x, const int m) {
 // The division, done for every grid point a site touches, took longer
 // there than the arithmetic done with that point. Not for the kernels:
 // on a GPU the kernels were slower with this form than with the
-// division.
+// division, and slower still with a form without any branch.
 inline int wrap_near(const int x, const int m) {
   const int y = (x < 0) ? x + m : x;
   if (y >= 0 && y < m) return y;
@@ -194,9 +192,11 @@ int& spread_method() {
 }
 
 // How the energies are gathered: 0 = as suits the execution space,
-// 1 = the kernel of gather_energy, 2 and 3 = the two ways for a single
-// thread below (Kokkos Serial only; elsewhere the kernel). 1 to 3 are
-// for the tests.
+// 1 = the kernel of gather_energy with one thread per slot and
+// molecule, 2 and 3 = the two ways for a single thread below (Kokkos
+// Serial only; elsewhere the kernel), 4 = the slots woven 16 at a time
+// (gather_energy_woven; with fewer than 16 slots the kernel). 1 to 4
+// are for the tests.
 int& gather_method() {
   static int method = 0;
   return method;
@@ -442,237 +442,67 @@ void gather_energy_serial(const GridSize& g, const int maxdst, const int slvmax,
 #endif
 
 // ---------------------------------------------------------------------
-// Trial: other forms of the kernel of gather_energy for a device with
-// many threads, chosen with the environment variable ERMOD_RECP_TRIAL.
-// Without it nothing here is used.
+// gather_energy for a device with many threads and 16 slots or more
 //
-// The kernel adds, for every solvent molecule and slot, 64 terms per
-// site (spline order 4): a weight times the value of the potential
-// grid at a point. It is far slower per term than the arithmetic
-// alone would be, and what holds it up is not known. Three suspects,
-// each of which can be taken away:
+// The kernel at the end of gather_energy gives a thread to every pair
+// of a slot and a solvent molecule. Each thread works out the spline
+// weights and grid indices of its molecule again, and of every stretch
+// of the grid it fetches it uses 4 numbers. Here the grids of 16 slots
+// are woven into one array first,
+//   woven(b, rc1, rc2, rc3, block) = cnvslt(rc1, rc2, rc3, 16 * block + b),
+// so that the 16 values of a grid point are neighbours in memory, and
+// a thread takes a molecule and the 16 slots of a block: the weights
+// and indices are worked out once for 16 slots, and what is fetched is
+// all used. A block that the slots do not fill is filled with zeros.
 //
-//   the divisions      the index of every grid point is brought into
-//                      the cell with a remainder (wrap), 84 for a
-//                      site, and a GPU has no instruction for the
-//                      division of whole numbers. Here the index of
-//                      the site is brought into the cell once, and
-//                      the points below it are found by a subtraction
-//                      and a choice;
-//   the order of the   threads next to each other have molecules next
-//   molecules          to each other in number, which are anywhere in
-//                      the cell, so that they read all over the grid.
-//                      Here the molecules are taken in the order of
-//                      their place on the grid (plane and row of the
-//                      first site), so that threads next to each other
-//                      read the same few rows;
-//   one grid a thread  a thread reads 4 numbers of a row and leaves
-//                      the rest of what was fetched with them unused.
-//                      Here the grids of 16 slots are woven into one
-//                      array, the 16 values of a point next to each
-//                      other, and a thread takes a molecule and 16
-//                      slots: what is fetched is all used, and the
-//                      weights and indices are worked out once for 16
-//                      slots.
+// Measured on a GPU (10000 water molecules, 200 slots a frame, grid
+// 42 x 42 x 42): 0.22 s in place of 0.78 s for 100 frames, the weaving
+// included (0.035 s). The woven array is as large as the grids
+// themselves. Also tried there, in the trial that led to this form:
+//   - the solvent molecules in the order of their place on the grid,
+//     so that threads next to each other read the same rows: a fifth
+//     faster with one thread per slot and molecule, no difference with
+//     the woven grids;
+//   - the grid indices without division (the index of the site brought
+//     into the cell once, the points below it by a subtraction and a
+//     choice): half as slow again as with the division of wrap().
 //
-//   ERMOD_RECP_TRIAL   1  no division in the loops
-//                      2  the molecules in the order of the grid
-//                      3  both
-//                      4  both, and 16 slots woven and taken together
-//                      5  as 4, the molecules in the order of their numbers
-//
-// Every sum has the terms, and the order, of the kernel: the energies
-// are the same to the last bit, unless the compiler fuses the
-// multiplication and the addition of a term in one form and not in
-// another.
-int& gather_trial() {
-  static int way = [] {
-    const char* env = std::getenv("ERMOD_RECP_TRIAL");
-    if (env == nullptr || env[0] == '\0') return 0;
-    const int v = std::atoi(env);
-    return (v >= 1 && v <= 5) ? v : 0;
-  }();
-  return way;
-}
-bool gather_trial_report() {
-  static const bool on = [] {
-    const char* env = std::getenv("ERMOD_RECP_TRIAL");
-    return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
-  }();
-  return on;
-}
-
+// Every sum has the terms, and the order, of the kernel.
 constexpr int woven_width = 16;
 
-struct GatherTrial {
-  ermod::DeviceView<int*> key, count, first, fill, order;
-  ermod::DeviceView<real_t*****> woven;  // (woven_width, ms1, ms2, ms3, blocks)
-  long calls = 0, woven_calls = 0, no_division_calls = 0;
-  double t_order = 0, t_weave = 0, t_gather = 0;
-  template <class V>
-  static void grow(V& v, const char* name, const std::size_t n) {
-    if (v.extent(0) >= n) return;
-    v = V();
-    v = V(Kokkos::view_alloc(std::string(name), Kokkos::WithoutInitializing), n + n / 2);
-  }
+struct WovenGrids {
+  ermod::DeviceView<real_t*****> grids;  // (woven_width, ms1, ms2, ms3, blocks)
 };
-GatherTrial& gather_scratch() {
-  static GatherTrial t;
-  return t;
+WovenGrids& woven_grids() {
+  static WovenGrids w;
+  return w;
 }
 
-// The index of the grid point cg below the one of a site. With
-// NoDivision, g has been brought into 0 .. m-1 and cg is less than m.
-template <bool NoDivision>
-KOKKOS_INLINE_FUNCTION int point_below(const int g, const int cg, const int m) {
-  if (NoDivision) {
-    const int r = g - cg;
-    return r < 0 ? r + m : r;
-  }
-  return wrap(g - cg, m);
-}
-
-// One thread per (slot, solvent molecule), as the kernel of
-// gather_energy; the molecules in the order given, if one is given.
-template <bool NoDivision>
-void gather_trial_kernel(const char* label, const int splodr, const int ms1, const int ms2, const int ms3,
-                         const int maxdst, const int slvmax, const bool use_lists, const bool ordered,
-                         const ermod::DeviceView<int*>& order, const ResidentView<const int*>& sltlist,
-                         const ResidentView<const int*>& tagpt, const ResidentView<const int*>& mol_begin_index,
-                         const ResidentView<const int*>& numsite, const ResidentView<const int*>& slvtag,
-                         const ResidentView<const real_t*>& charge, const ResidentView<const real_t***>& splslv,
-                         const ResidentView<const int**>& grdslv, const ResidentView<const real_t****>& cnvslt,
-                         const ResidentView<real_t**>& uvengy) {
-  Kokkos::parallel_for(
-      label, Kokkos::RangePolicy<ermod::ExecSpace>(0, maxdst * slvmax),
-      KOKKOS_LAMBDA(const int idx) {
-        const int cnt = idx / slvmax;
-        const int j = idx - cnt * slvmax;
-        const int k = ordered ? order(j) : j;
-        const int i = use_lists ? tagpt(k) : k + 1;
-        if (use_lists && i == sltlist(cnt)) return;
-
-        const int svi = slvtag(i - 1);
-        const int stmax = numsite(i - 1);
-        const int ati0 = mol_begin_index(i - 1) - 1;
-
-        real_t pairep = 0;
-        for (int sid = 0; sid < stmax; ++sid) {
-          const int ptrnk = svi - 1 + sid;
-          const real_t chr = charge(ati0 + sid);
-          const int g1 = NoDivision ? wrap(grdslv(0, ptrnk), ms1) : grdslv(0, ptrnk);
-          const int g2 = NoDivision ? wrap(grdslv(1, ptrnk), ms2) : grdslv(1, ptrnk);
-          const int g3 = NoDivision ? wrap(grdslv(2, ptrnk), ms3) : grdslv(2, ptrnk);
-          for (int cg3 = 0; cg3 < splodr; ++cg3) {
-            const real_t fac1 = chr * splslv(cg3, 2, ptrnk);
-            const int rc3 = point_below<NoDivision>(g3, cg3, ms3);
-            for (int cg2 = 0; cg2 < splodr; ++cg2) {
-              const real_t fac2 = fac1 * splslv(cg2, 1, ptrnk);
-              const int rc2 = point_below<NoDivision>(g2, cg2, ms2);
-              for (int cg1 = 0; cg1 < splodr; ++cg1) {
-                const real_t fac3 = fac2 * splslv(cg1, 0, ptrnk);
-                const int rc1 = point_below<NoDivision>(g1, cg1, ms1);
-                pairep = pairep + fac3 * cnvslt(rc1, rc2, rc3, cnt);
-              }
-            }
-          }
-        }
-        uvengy(k, cnt) = uvengy(k, cnt) + pairep;
-      });
-}
-
-// The trial forms; false if the way asked for is not one of them.
-bool gather_energy_trial(const int way, const char* label, const GridSize& g, const int maxdst, const int slvmax,
+void gather_energy_woven(const char* label, const GridSize& g, const int maxdst, const int slvmax,
                          const bool use_lists, const ResidentView<const int*>& sltlist,
                          const ResidentView<const int*>& tagpt, const ResidentView<const int*>& mol_begin_index,
                          const ResidentView<const int*>& numsite, const ResidentView<const int*>& slvtag,
                          const ResidentView<const real_t*>& charge, const ResidentView<const real_t***>& splslv,
                          const ResidentView<const int**>& grdslv, const ResidentView<const real_t****>& cnvslt,
                          const ResidentView<real_t**>& uvengy) {
-  if (way < 1 || way > 5) return false;
   using Range = Kokkos::RangePolicy<ermod::ExecSpace>;
   const int splodr = g.splodr, ms1 = g.ms1, ms2 = g.ms2, ms3 = g.ms3;
-  GatherTrial& T = gather_scratch();
-  Kokkos::Timer timer;
-  ++T.calls;
-
-  // without division only if the points below a site stay within one
-  // cell length of it
-  const bool no_division = (way != 2) && splodr <= ms1 && splodr <= ms2 && splodr <= ms3;
-  const bool ordered = (way >= 2 && way <= 4);
-  const bool woven = (way >= 4) && no_division && maxdst >= woven_width;
-  if (no_division) ++T.no_division_calls;
-
-  // ---- the molecules in the order of their place on the grid: plane
-  // and row of the first site. Within a row the order is as it comes,
-  // which changes nothing in the energies.
-  ermod::DeviceView<int*> order;
-  if (ordered) {
-    const int bins = ms2 * ms3;
-    GatherTrial::grow(T.key, "ermod::recpcal::order_key", slvmax);
-    GatherTrial::grow(T.order, "ermod::recpcal::order", slvmax);
-    GatherTrial::grow(T.count, "ermod::recpcal::order_count", bins + 1);
-    GatherTrial::grow(T.first, "ermod::recpcal::order_first", bins + 1);
-    GatherTrial::grow(T.fill, "ermod::recpcal::order_fill", bins + 1);
-    const ermod::DeviceView<int*> key = T.key, count = T.count, first = T.first, fill = T.fill;
-    order = T.order;
-    const ermod::DeviceView<int*> order_out = T.order;
-    Kokkos::deep_copy(count, 0);
-    Kokkos::deep_copy(fill, 0);
-    Kokkos::parallel_for(
-        "ermod::recpcal::order_key", Range(0, slvmax),
-        KOKKOS_LAMBDA(const int k) {
-          const int i = use_lists ? tagpt(k) : k + 1;
-          const int svi = slvtag(i - 1);
-          int bin = 0;
-          if (svi >= 1 && numsite(i - 1) > 0) bin = wrap(grdslv(2, svi - 1), ms3) * ms2 + wrap(grdslv(1, svi - 1), ms2);
-          key(k) = bin;
-          Kokkos::atomic_fetch_add(&count(bin), 1);
-        });
-    Kokkos::parallel_scan(
-        "ermod::recpcal::order_first", Range(0, bins + 1),
-        KOKKOS_LAMBDA(const int b, int& sum, const bool final) {
-          if (final) first(b) = sum;
-          sum += count(b);
-        });
-    Kokkos::parallel_for(
-        "ermod::recpcal::order", Range(0, slvmax),
-        KOKKOS_LAMBDA(const int k) {
-          const int bin = key(k);
-          order_out(first(bin) + Kokkos::atomic_fetch_add(&fill(bin), 1)) = k;
-        });
-    Kokkos::fence("ermod::recpcal::order");
-    T.t_order += timer.seconds();
-    timer.reset();
-  }
-
-  if (!woven) {
-    if (no_division)
-      gather_trial_kernel<true>(label, splodr, ms1, ms2, ms3, maxdst, slvmax, use_lists, ordered, order, sltlist,
-                                tagpt, mol_begin_index, numsite, slvtag, charge, splslv, grdslv, cnvslt, uvengy);
-    else
-      gather_trial_kernel<false>(label, splodr, ms1, ms2, ms3, maxdst, slvmax, use_lists, ordered, order, sltlist,
-                                 tagpt, mol_begin_index, numsite, slvtag, charge, splslv, grdslv, cnvslt, uvengy);
-    Kokkos::fence(label);
-    T.t_gather += timer.seconds();
-    return true;
-  }
-
-  // ---- 16 slots woven: woven(b, rc1, rc2, rc3, block) is the grid of
-  // slot 16 * block + b, and zero where there is no such slot
   const int nblock = (maxdst + woven_width - 1) / woven_width;
-  if (T.woven.extent(1) != static_cast<std::size_t>(ms1) || T.woven.extent(2) != static_cast<std::size_t>(ms2) ||
-      T.woven.extent(3) != static_cast<std::size_t>(ms3) || T.woven.extent(4) < static_cast<std::size_t>(nblock)) {
-    T.woven = ermod::DeviceView<real_t*****>();
-    T.woven = ermod::DeviceView<real_t*****>(
+  const int ngrid = ms1 * ms2 * ms3;
+  if (static_cast<std::int64_t>(ngrid) * nblock > std::numeric_limits<int>::max())
+    Kokkos::abort("ermod recpcal: too many grid points for one kernel");
+
+  WovenGrids& W = woven_grids();
+  if (W.grids.extent(1) != static_cast<std::size_t>(ms1) || W.grids.extent(2) != static_cast<std::size_t>(ms2) ||
+      W.grids.extent(3) != static_cast<std::size_t>(ms3) || W.grids.extent(4) < static_cast<std::size_t>(nblock)) {
+    W.grids = ermod::DeviceView<real_t*****>();
+    W.grids = ermod::DeviceView<real_t*****>(
         Kokkos::view_alloc(std::string("ermod::recpcal::woven_grids"), Kokkos::WithoutInitializing), woven_width, ms1,
         ms2, ms3, nblock);
   }
-  const ermod::DeviceView<real_t*****> wov = T.woven;
-  const int ngrid = ms1 * ms2 * ms3;
-  if (static_cast<std::int64_t>(ngrid) * nblock > std::numeric_limits<int>::max() ||
-      static_cast<std::int64_t>(nblock) * slvmax > std::numeric_limits<int>::max())
-    Kokkos::abort("ermod recpcal: too many grid points for one kernel");
+  const ermod::DeviceView<real_t*****> woven = W.grids;
+
+  // one thread per grid point and block
   Kokkos::parallel_for(
       "ermod::recpcal::weave", Range(0, ngrid * nblock),
       KOKKOS_LAMBDA(const int idx) {
@@ -684,44 +514,39 @@ bool gather_energy_trial(const int way, const char* label, const GridSize& g, co
         const int rc1 = rest - rc2 * ms1;
         for (int b = 0; b < woven_width; ++b) {
           const int cnt = blk * woven_width + b;
-          wov(b, rc1, rc2, rc3, blk) = (cnt < maxdst) ? cnvslt(rc1, rc2, rc3, cnt) : real_t(0);
+          woven(b, rc1, rc2, rc3, blk) = (cnt < maxdst) ? cnvslt(rc1, rc2, rc3, cnt) : real_t(0);
         }
       });
-  Kokkos::fence("ermod::recpcal::weave");
-  T.t_weave += timer.seconds();
-  timer.reset();
 
-  // one thread per (block of slots, solvent molecule)
+  // one thread per (block of slots, solvent molecule), each the only
+  // writer of its uvengy elements
   Kokkos::parallel_for(
       label, Range(0, nblock * slvmax),
       KOKKOS_LAMBDA(const int idx) {
         const int blk = idx / slvmax;
-        const int j = idx - blk * slvmax;
-        const int k = ordered ? order(j) : j;
+        const int k = idx - blk * slvmax;
         const int i = use_lists ? tagpt(k) : k + 1;
 
-        const int svi = slvtag(i - 1);
+        const int svi = slvtag(i - 1);  // validated by the caller
         const int stmax = numsite(i - 1);
         const int ati0 = mol_begin_index(i - 1) - 1;
 
-        real_t sum[woven_width];
-        for (int b = 0; b < woven_width; ++b) sum[b] = 0;
+        real_t pairep[woven_width];
+        for (int b = 0; b < woven_width; ++b) pairep[b] = 0;
         for (int sid = 0; sid < stmax; ++sid) {
           const int ptrnk = svi - 1 + sid;
           const real_t chr = charge(ati0 + sid);
-          const int g1 = wrap(grdslv(0, ptrnk), ms1);
-          const int g2 = wrap(grdslv(1, ptrnk), ms2);
-          const int g3 = wrap(grdslv(2, ptrnk), ms3);
+          const int grid1 = grdslv(0, ptrnk);
           for (int cg3 = 0; cg3 < splodr; ++cg3) {
             const real_t fac1 = chr * splslv(cg3, 2, ptrnk);
-            const int rc3 = point_below<true>(g3, cg3, ms3);
+            const int rc3 = wrap(grdslv(2, ptrnk) - cg3, ms3);
             for (int cg2 = 0; cg2 < splodr; ++cg2) {
               const real_t fac2 = fac1 * splslv(cg2, 1, ptrnk);
-              const int rc2 = point_below<true>(g2, cg2, ms2);
+              const int rc2 = wrap(grdslv(1, ptrnk) - cg2, ms2);
               for (int cg1 = 0; cg1 < splodr; ++cg1) {
                 const real_t fac3 = fac2 * splslv(cg1, 0, ptrnk);
-                const int rc1 = point_below<true>(g1, cg1, ms1);
-                for (int b = 0; b < woven_width; ++b) sum[b] = sum[b] + fac3 * wov(b, rc1, rc2, rc3, blk);
+                const int rc1 = wrap(grid1 - cg1, ms1);
+                for (int b = 0; b < woven_width; ++b) pairep[b] = pairep[b] + fac3 * woven(b, rc1, rc2, rc3, blk);
               }
             }
           }
@@ -730,28 +555,15 @@ bool gather_energy_trial(const int way, const char* label, const GridSize& g, co
           const int cnt = blk * woven_width + b;
           if (cnt >= maxdst) break;
           if (use_lists && i == sltlist(cnt)) continue;
-          uvengy(k, cnt) = uvengy(k, cnt) + sum[b];
+          uvengy(k, cnt) = uvengy(k, cnt) + pairep[b];
         }
       });
-  Kokkos::fence(label);
-  T.t_gather += timer.seconds();
-  ++T.woven_calls;
-  return true;
 }
 
-void gather_trial_report_print() {
-  GatherTrial& T = gather_scratch();
-  if (gather_trial_report() && T.calls > 0)
-    std::fprintf(stderr,
-                 "\nReciprocal-space energies with ERMOD_RECP_TRIAL=%d: %ld calls (%ld without division in the "
-                 "loops, %ld with the slots woven)\n"
-                 "   time in seconds: order of the molecules %.3f, weaving %.3f, energies %.3f\n",
-                 gather_trial(), T.calls, T.no_division_calls, T.woven_calls, T.t_order, T.t_weave, T.t_gather);
-  T = GatherTrial();
-}
-
-// Energy of the solvent sites in the potential grids; one thread per
-// (slot, solvent molecule), each the only writer of its uvengy element.
+// Energy of the solvent sites in the potential grids. With many
+// threads and 16 slots or more: gather_energy_woven. Otherwise one
+// thread per (slot, solvent molecule), each the only writer of its
+// uvengy element.
 //   tagpt given     : solvent molecule tagpt(k), skipped when it is the
 //                     solute of the slot, sltlist(cnt)
 //   tagpt not given : solvent molecule k
@@ -770,7 +582,7 @@ void gather_energy(const char* label, const GridSize& g, const int maxdst,
 
 #if defined(KOKKOS_ENABLE_SERIAL)
   // one thread on the host: the arrays are ordinary memory
-  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && gather_method() != 1 && gather_trial() == 0) {
+  if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && gather_method() != 1 && gather_method() != 4) {
     gather_energy_serial(g, maxdst, slvmax, sltlist_p, tagpt_p, mol_begin_index_p, numsite_p, slvtag_p,
                          charge_p, splslv_p, grdslv_p, cnvslt_p, uvengy_p);
     return;
@@ -791,11 +603,12 @@ void gather_energy(const char* label, const GridSize& g, const int maxdst,
   const ResidentView<const real_t****> cnvslt(cnvslt_p, ms1, ms2, ms3, maxdst);
   const ResidentView<real_t**> uvengy(uvengy_p, slvmax, maxdst);
 
-  // trial forms (ERMOD_RECP_TRIAL)
-  if (gather_trial() != 0 && gather_energy_trial(gather_trial(), label, g, maxdst, slvmax, use_lists, sltlist, tagpt,
-                                                 mol_begin_index, numsite, slvtag, charge, splslv, grdslv, cnvslt,
-                                                 uvengy))
+  if ((gather_method() == 0 || gather_method() == 4) && maxdst >= woven_width) {
+    gather_energy_woven(label, g, maxdst, slvmax, use_lists, sltlist, tagpt, mol_begin_index, numsite, slvtag, charge,
+                        splslv, grdslv, cnvslt, uvengy);
+    Kokkos::fence(label);
     return;
+  }
 
   Kokkos::parallel_for(
       label, Kokkos::RangePolicy<ermod::ExecSpace>(0, maxdst * slvmax),
@@ -859,7 +672,7 @@ namespace ermod {
 
 void recpcal_release() {
   solute_scratch() = SoluteScratch();
-  gather_trial_report_print();
+  woven_grids() = WovenGrids();
 }
 
 }  // namespace ermod
@@ -1211,8 +1024,6 @@ void ermod_recpcal_set_spread(int method) { spread_method() = method; }
 
 // for the tests: how the energies are gathered (see gather_method)
 void ermod_recpcal_set_gather(int method) { gather_method() = method; }
-// for the tests: the trial forms of the kernel (see gather_trial)
-void ermod_recpcal_set_trial(int way) { gather_trial() = (way >= 1 && way <= 5) ? way : 0; }
 
 // recpcal_energy_soln: for cnt = 1..maxdst and k = 1..slvmax, adds to
 // uvengy(k, cnt) the energy of solvent molecule tagpt(k) in the

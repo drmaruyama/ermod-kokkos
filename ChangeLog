@@ -68,6 +68,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     within reach are listed too, and each listed site gets a thread;
     faster again (3.5 times), for 12 bytes of device memory per listed
     site. The values are the same.
+    * Reciprocal space: with 16 solute configurations (insertions) or
+    more in a frame, their potential grids are woven into one array, 16
+    at a time, and one thread works out the energies of a solvent
+    molecule with 16 configurations; 3.5 times faster. The woven array
+    takes as much device memory as the grids. The values are the same.
     * The potential grids of the solute configurations (insertions) of
     a frame are made together, with one kernel and one batched
     transform, instead of half a dozen kernels per configuration.

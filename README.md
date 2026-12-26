@@ -318,7 +318,7 @@ grid 42 x 42 x 42, single precision, on a Sapphire Rapids processor
 |---|---|
 | one process, with `ERMOD_FAST_ERF` | 54 s |
 | four processes (MPI), with `ERMOD_FAST_ERF` | 15 s |
-| one NVIDIA GPU, one process | 4.2 s |
+| one NVIDIA GPU, one process | 3.7 s |
 | for comparison: ERmod 1.0.5 (Intel compiler, MKL), one process | 185 s |
 
 Of the 54 s, 34 s are the real-space part, 10 s the potential grids of
@@ -329,8 +329,9 @@ Without `ERMOD_FAST_ERF` the real-space part takes 40 s instead of
 34 s. See "When to use `ERMOD_FAST_ERF`" above for what the variable
 changes and how to check it.
 
-On the GPU the real-space part takes 0.35 s of the 4.2 s, and 0.26 s
-with `ERMOD_SITE_LIST`; see "The list of sites on a GPU" above.
+On the GPU the real-space part takes 0.35 s of the 3.7 s, and 0.26 s
+with `ERMOD_SITE_LIST`; see "The list of sites on a GPU" above. The
+start of Kokkos and CUDA is 0.6 s of it.
 
 ## Reproducibility
 
