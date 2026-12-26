@@ -43,6 +43,8 @@
 #include <cstring>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -666,6 +668,54 @@ SoluteScratch& solute_scratch() {
   return s;
 }
 
+// Measurement: where the time of the potential grids of the solute
+// goes when they are made together (ermod_recpcal_solute_grids), step
+// by step. With the environment variable ERMOD_GRID_TIMING set, every
+// step waits for the device to finish before the clock is read, and
+// the sums are printed at the end of the run; without it nothing waits
+// and nothing is printed.
+struct GridTimes {
+  enum Step { clear, splines, to_device, spread, plan, forward, self_energy, greens, backward, nstep };
+  double seconds[nstep] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  long calls = 0;
+  double slots = 0;
+};
+GridTimes& grid_times() {
+  static GridTimes t;
+  return t;
+}
+bool grid_timing() {
+  static const bool on = [] {
+    const char* env = std::getenv("ERMOD_GRID_TIMING");
+    return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+  }();
+  return on;
+}
+void grid_times_print() {
+  GridTimes& t = grid_times();
+  if (grid_timing() && t.calls > 0) {
+    static const char* const names[GridTimes::nstep] = {
+        "grids cleared",
+        "spline weights of the solute (host)",
+        "spline weights to the device",
+        "charges spread over the grids",
+        "plans of the transforms",
+        "transform to reciprocal space",
+        "self-energy (kernel, to the host)",
+        "Green's function",
+        "transform back to real space"};
+    double total = 0;
+    for (int i = 0; i < GridTimes::nstep; ++i) total += t.seconds[i];
+    std::fprintf(stderr, "\nPotential grids of the solute (ERMOD_GRID_TIMING): %ld calls, %.0f grids, seconds\n",
+                 t.calls, t.slots);
+    for (int i = 0; i < GridTimes::nstep; ++i)
+      std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", names[i], t.seconds[i],
+                   total > 0 ? 100.0 * t.seconds[i] / total : 0.0);
+    std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
+  }
+  t = GridTimes();
+}
+
 }  // namespace
 
 namespace ermod {
@@ -673,6 +723,7 @@ namespace ermod {
 void recpcal_release() {
   solute_scratch() = SoluteScratch();
   woven_grids() = WovenGrids();
+  grid_times_print();
 }
 
 }  // namespace ermod
@@ -700,6 +751,15 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst,
 // does it itself: a grid cleared just before the charges are spread on
 // it is in the cache of the processor for that, while the grids of all
 // the slots cleared in one go are not.
+// For ERMOD_GRID_TIMING: whether it is set, and seconds spent outside
+// ermod_recpcal_solute_grids, in clearing the grids (step 0) and in the
+// spline weights of the solute worked out on the host (step 1).
+int ermod_recpcal_grid_timing() { return grid_timing() ? 1 : 0; }
+void ermod_recpcal_grid_time(int step, double seconds) {
+  if (step == 0) grid_times().seconds[GridTimes::clear] += seconds;
+  if (step == 1) grid_times().seconds[GridTimes::splines] += seconds;
+}
+
 int ermod_recpcal_solute_grid_clears() {
 #if defined(ERMOD_RECP_SPREAD_LOOP)
   if (std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && spread_method() == 0) return 1;
@@ -900,6 +960,21 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   real_t* const grids_p = cnvslt_p + ngrid * (first - 1);
   const ResidentView<real_t****> grids(grids_p, ms1, ms2, ms3, nbatch);
 
+  // for ERMOD_GRID_TIMING: the time since the last lap goes to a step
+  const bool timing = grid_timing();
+  GridTimes& times = grid_times();
+  Kokkos::Timer timer;
+  const auto lap = [&](const GridTimes::Step step) {
+    if (!timing) return;
+    Kokkos::fence("ermod::recpcal::grid_timing");
+    times.seconds[step] += timer.seconds();
+    timer.reset();
+  };
+  if (timing) {
+    ++times.calls;
+    times.slots += nbatch;
+  }
+
   // ---- the spline data of the solute in every slot: host -> device
   SoluteScratch& scratch = solute_scratch();
   if (static_cast<int>(scratch.splval_batch.extent(0)) != splodr ||
@@ -932,6 +1007,7 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   const ermod::DeviceView<const int***> grdval = scratch.grdval_batch;
   const ermod::DeviceView<const int*> tagslt = scratch.tagslt_batch;
   complex_t* const rcp_p = scratch.rcp_batch.data();
+  lap(GridTimes::to_device);
 
   // ---- 1. spread the charges: one thread per plane of the grid of
   // every slot (see spread_on_plane)
@@ -949,9 +1025,13 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
                         SlotOf<Points>{grdval, b}, charge, ati0);
       });
 
+  lap(GridTimes::spread);
+
   // ---- 2. to reciprocal space
   void* const plans = ermod_fft_batch_plan(ms1, ms2, ms3, nbatch, grids_p, rcp_p);
+  lap(GridTimes::plan);
   ermod_fft_batch_r2c(plans, grids_p, rcp_p);
+  lap(GridTimes::forward);
 
   // ---- 3. self-energy. A sum taken by a kernel as a whole depends on
   // how the device divides it among its threads, and one thread per
@@ -1002,6 +1082,8 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
     }
   }
 
+  lap(GridTimes::self_energy);
+
   // ---- 4. Green's function
   const std::int64_t nall = static_cast<std::int64_t>(nhalf) * nbatch;
   const ResidentView<complex_t*> rcp_all(rcp_p, nall);
@@ -1014,8 +1096,11 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
         rcp_all(idx) = engfac_flat(at) * rcp_all(idx);
       });
 
+  lap(GridTimes::greens);
+
   // ---- 5. back to real space
   ermod_fft_batch_c2r(plans, rcp_p, grids_p);
+  lap(GridTimes::backward);
 }
 
 // for the tests: how a single thread spreads the charges (see

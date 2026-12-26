@@ -48,6 +48,8 @@ void* ermod_fft_plan_c2r(int n1, int n2, int n3);
 // recpcal.cpp
 void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst, ermod::real_t* cnvslt);
 int ermod_recpcal_solute_grid_clears();
+int ermod_recpcal_grid_timing();
+void ermod_recpcal_grid_time(int step, double seconds);
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
                                 const ermod::real_t* splval_host, const int* grdval_host,
@@ -205,8 +207,11 @@ class Reciprocal {
     grdval_.resize(static_cast<std::size_t>(3) * stmax);
 
     const bool together = solute_grids_together();
+    const bool timing = together && ermod_recpcal_grid_timing() != 0;  // ERMOD_GRID_TIMING
+    Kokkos::Timer timer;
     if (together || ermod_recpcal_solute_grid_clears() == 0)
       ermod_recpcal_clear_grids(ms_[0], ms_[1], ms_[2], maxdst, cnvslt_.data());
+    if (timing) ermod_recpcal_grid_time(0, timer.seconds());
 
     if (together) {
       // ---- several slots at a time: as many as keep the work array
@@ -223,6 +228,7 @@ class Reciprocal {
       tagslt_block_.resize(block);
       for (int first = 1; first <= maxdst; first += block) {
         const int nb = std::min(block, maxdst - first + 1);
+        timer.reset();
         for (int b = 0; b < nb; ++b) {
           const int cnt = first + b;
           const int imol = sltlist ? sltlist[cnt - 1] : tagslt;
@@ -235,6 +241,7 @@ class Reciprocal {
                                &grdval_[static_cast<std::size_t>(3) * (stmax * b + sid)]);
           }
         }
+        if (timing) ermod_recpcal_grid_time(1, timer.seconds());
         ermod_recpcal_solute_grids(first, nb, stmax, order_, ms_[0], ms_[1], ms_[2], nummol_, numatm,
                                    tagslt_block_.data(), splval_.data(), grdval_.data(), mol_begin_index_dev,
                                    charge_dev, cnvslt_.data(), engfac_.data(), &self_energy_[first - 1]);
