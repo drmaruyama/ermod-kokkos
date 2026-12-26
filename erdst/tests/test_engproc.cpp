@@ -148,12 +148,22 @@ int main(int argc, char** argv) {
         if (method == 1) by_columns = to_host(d_work);
         if (method == 0) Kokkos::deep_copy(d_ecorr, d_work);
       }
+      // and by pairs with the rows in blocks (a trial)
+      std::vector<double> in_blocks;
+      {
+        auto d_work = to_device("ecorr_work", before);
+        ermod_ecorr_set_method(4);
+        ermod_ecorr_update(ermax, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
+        ermod_ecorr_set_method(0);
+        in_blocks = to_host(d_work);
+      }
       check(round == 0 ? "ecorr_update" : "ecorr_update, again", to_host(d_ecorr), want);
       const std::vector<double> chosen = to_host(d_ecorr);
       const bool same = (std::memcmp(by_columns.data(), by_pairs.data(), by_pairs.size() * sizeof(double)) == 0) &&
+                        (std::memcmp(by_columns.data(), in_blocks.data(), by_pairs.size() * sizeof(double)) == 0) &&
                         (std::memcmp(by_columns.data(), by_whole_columns.data(), by_pairs.size() * sizeof(double)) == 0) &&
                         (std::memcmp(by_columns.data(), chosen.data(), chosen.size() * sizeof(double)) == 0);
-      std::printf("%-28s by columns, by whole columns and by pairs: %s\n",
+      std::printf("%-28s by columns, whole columns, pairs and blocks: %s\n",
                   round == 0 ? "ecorr_update" : "ecorr_update, again", same ? "same bits  ok" : "DIFFERENT  FAIL");
       if (!same) ++nfail;
     }
@@ -201,8 +211,8 @@ int main(int argc, char** argv) {
           }
         }
       }
-      std::vector<double> result[4];
-      for (int method = 3; method >= 0; --method) {
+      std::vector<double> result[5];
+      for (int method = 4; method >= 0; --method) {
         auto d_work = to_device("ecorr_work", start);
         ermod_ecorr_set_method(method);
         ermod_ecorr_update(big, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
@@ -212,9 +222,9 @@ int main(int argc, char** argv) {
       const char* const label = (shape == 0) ? "ecorr_update, larger" : "ecorr_update, many";
       check(label, result[0], big_want);
       bool same = true;
-      for (int method = 1; method <= 3; ++method)
+      for (int method = 1; method <= 4; ++method)
         same = same && (std::memcmp(result[0].data(), result[method].data(), result[0].size() * sizeof(double)) == 0);
-      std::printf("%-28s by columns, by whole columns and by pairs: %s\n", label, same ? "same bits  ok" : "DIFFERENT  FAIL");
+      std::printf("%-28s by columns, whole columns, pairs and blocks: %s\n", label, same ? "same bits  ok" : "DIFFERENT  FAIL");
       if (!same) ++nfail;
     }
 
