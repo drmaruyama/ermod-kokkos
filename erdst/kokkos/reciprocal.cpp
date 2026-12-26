@@ -172,18 +172,31 @@ class Reciprocal {
   // construction.
   bool prepare_solvent(const int slvmax, const int* tagpt, const int* numsite,
                        const int* mol_begin_index, const real_t* sitepos, const real_t* invcl) {
+    // The sites of molecules that follow each other, in the coordinates
+    // and in the spline tables alike, are handed over in one stretch
+    // (site_splines works on many sites at once).
+    int run_ati = 0, run_p = 0, run_n = 0;
+    const auto flush = [&]() {
+      if (run_n > 0)
+        ermod::site_splines(spline_, invcl, ms_, static_cast<std::size_t>(run_n), sitepos + 3 * run_ati,
+                            &splslv_h_(0, 0, run_p), &grdslv_h_(0, run_p));
+      run_n = 0;
+    };
     for (int k = 0; k < slvmax; ++k) {
       const int i = tagpt[k];
       const int svi = slvtag_h_(i - 1);
       if (svi <= 0) return false;
       const int stmax = numsite[i - 1];
-      for (int sid = 0; sid < stmax; ++sid) {
-        const int ati = mol_begin_index[i - 1] - 1 + sid;
-        const int p = svi - 1 + sid;
-        ermod::site_spline(spline_, invcl, ms_, sitepos + 3 * ati, &splslv_h_(0, 0, p),
-                           &grdslv_h_(0, p));
+      const int ati = mol_begin_index[i - 1] - 1;
+      const int p = svi - 1;
+      if (run_n > 0 && (ati != run_ati + run_n || p != run_p + run_n)) flush();
+      if (run_n == 0) {
+        run_ati = ati;
+        run_p = p;
       }
+      run_n += stmax;
     }
+    flush();
     Kokkos::deep_copy(splslv_, splslv_h_);
     Kokkos::deep_copy(grdslv_, grdslv_h_);
     return true;
@@ -234,12 +247,9 @@ class Reciprocal {
           const int imol = sltlist ? sltlist[cnt - 1] : tagslt;
           const int offset = sltlist ? 0 : (cnt - 1) * stmax;
           tagslt_block_[b] = imol;
-          for (int sid = 0; sid < stmax; ++sid) {
-            const int ati = mol_begin_index[imol - 1] - 1 + sid + offset;
-            ermod::site_spline(spline_, invcl, ms_, sitepos + 3 * ati,
-                               &splval_[per_slot * b + static_cast<std::size_t>(order_) * 3 * sid],
-                               &grdval_[static_cast<std::size_t>(3) * (stmax * b + sid)]);
-          }
+          const int ati = mol_begin_index[imol - 1] - 1 + offset;
+          ermod::site_splines(spline_, invcl, ms_, static_cast<std::size_t>(stmax), sitepos + 3 * ati,
+                              &splval_[per_slot * b], &grdval_[static_cast<std::size_t>(3) * stmax * b]);
         }
         if (timing) ermod_recpcal_grid_time(1, timer.seconds());
         ermod_recpcal_solute_grids(first, nb, stmax, order_, ms_[0], ms_[1], ms_[2], nummol_, numatm,
@@ -252,11 +262,9 @@ class Reciprocal {
     for (int cnt = 1; cnt <= maxdst; ++cnt) {
       const int imol = sltlist ? sltlist[cnt - 1] : tagslt;
       const int offset = sltlist ? 0 : (cnt - 1) * stmax;
-      for (int sid = 0; sid < stmax; ++sid) {
-        const int ati = mol_begin_index[imol - 1] - 1 + sid + offset;
-        ermod::site_spline(spline_, invcl, ms_, sitepos + 3 * ati,
-                           &splval_[static_cast<std::size_t>(order_) * 3 * sid], &grdval_[3 * sid]);
-      }
+      const int ati = mol_begin_index[imol - 1] - 1 + offset;
+      ermod::site_splines(spline_, invcl, ms_, static_cast<std::size_t>(stmax), sitepos + 3 * ati, splval_.data(),
+                          grdval_.data());
       self_energy_[cnt - 1] = ermod_recpcal_solute_grid(
           plan_r2c_, plan_c2r_, cnt, imol, stmax, order_, ms_[0], ms_[1], ms_[2], nummol_, numatm,
           splval_.data(), grdval_.data(), mol_begin_index_dev, charge_dev, cnvslt_.data(),

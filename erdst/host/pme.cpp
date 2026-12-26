@@ -63,6 +63,75 @@ void site_spline(const BSpline& spline, const real_t invcl[9], const int ms[3], 
   }
 }
 
+namespace {
+
+// site_splines for a block of sites. "values(u, w)" writes the weights
+// for the offset u. Each loop does to all sites what site_spline does
+// to one, operation for operation.
+template <class Values>
+inline void site_splines_block(const int order, const real_t invcl[9], const int ms[3], const std::size_t n,
+                               const real_t* x, real_t* weights, int* grid, const Values& values) {
+  const real_t a0 = invcl[0], a1 = invcl[3], a2 = invcl[6];
+  const real_t b0 = invcl[1], b1 = invcl[4], b2 = invcl[7];
+  const real_t c0 = invcl[2], c1 = invcl[5], c2 = invcl[8];
+  const real_t m0 = static_cast<real_t>(ms[0]), m1 = static_cast<real_t>(ms[1]), m2 = static_cast<real_t>(ms[2]);
+  constexpr std::size_t block = 256;
+  real_t u[3 * block];
+  for (std::size_t first = 0; first < n; first += block) {
+    const std::size_t count = (n - first < block) ? n - first : block;
+    const real_t* const xs = x + 3 * first;
+    int* const gs = grid + 3 * first;
+    real_t* const ws = weights + 3 * first * static_cast<std::size_t>(order);
+    // fractional coordinates along the cell vectors
+    for (std::size_t i = 0; i < count; ++i) {
+      const real_t x0 = xs[3 * i], x1 = xs[3 * i + 1], x2 = xs[3 * i + 2];
+      u[3 * i] = (a0 * x0 + a1 * x1) + a2 * x2;
+      u[3 * i + 1] = (b0 * x0 + b1 * x1) + b2 * x2;
+      u[3 * i + 2] = (c0 * x0 + c1 * x1) + c2 * x2;
+    }
+    // folded into [0, 1)
+    for (std::size_t q = 0; q < 3 * count; ++q) u[q] = u[q] - std::floor(u[q]);
+    // in grid steps
+    for (std::size_t i = 0; i < count; ++i) {
+      u[3 * i] = u[3 * i] * m0;
+      u[3 * i + 1] = u[3 * i + 1] * m1;
+      u[3 * i + 2] = u[3 * i + 2] * m2;
+    }
+    // the grid point below, and the offset from it
+    for (std::size_t q = 0; q < 3 * count; ++q) {
+      const int rci = static_cast<int>(u[q]);
+      gs[q] = rci;
+      u[q] = u[q] - static_cast<real_t>(rci);
+    }
+    for (std::size_t q = 0; q < 3 * count; ++q) values(u[q], ws + q * static_cast<std::size_t>(order));
+  }
+}
+
+template <int Order>
+void site_splines_fixed(const real_t invcl[9], const int ms[3], const std::size_t n, const real_t* x,
+                        real_t* weights, int* grid) {
+  site_splines_block(Order, invcl, ms, n, x, weights, grid,
+                     [](const real_t u, real_t* w) { BSpline::values_fixed<Order>(u, w); });
+}
+
+}  // namespace
+
+void site_splines(const BSpline& spline, const real_t invcl[9], const int ms[3], const std::size_t n,
+                  const real_t* x, real_t* weights, int* grid) {
+  switch (spline.order()) {
+    case 2: site_splines_fixed<2>(invcl, ms, n, x, weights, grid); break;
+    case 3: site_splines_fixed<3>(invcl, ms, n, x, weights, grid); break;
+    case 4: site_splines_fixed<4>(invcl, ms, n, x, weights, grid); break;
+    case 5: site_splines_fixed<5>(invcl, ms, n, x, weights, grid); break;
+    case 6: site_splines_fixed<6>(invcl, ms, n, x, weights, grid); break;
+    case 7: site_splines_fixed<7>(invcl, ms, n, x, weights, grid); break;
+    case 8: site_splines_fixed<8>(invcl, ms, n, x, weights, grid); break;
+    default:
+      site_splines_block(spline.order(), invcl, ms, n, x, weights, grid,
+                         [&spline](const real_t u, real_t* w) { spline.values_all(u, w); });
+  }
+}
+
 void spline_axis_factor(const BSpline& spline, const int n, real_t* splfc) {
   const int order = spline.order();
   for (int rci = 0; rci < n; ++rci) {

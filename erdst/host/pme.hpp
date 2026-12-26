@@ -27,6 +27,8 @@
 
 #include <vector>
 
+#include <cstddef>
+
 #include "real.hpp"
 #include "spline.hpp"
 
@@ -40,6 +42,16 @@ namespace ermod {
 //   grid   : grid[m], the grid point at or below the site
 void site_spline(const BSpline& spline, const real_t invcl[9], const int ms[3], const real_t x[3],
                  real_t* weights, int grid[3]);
+
+// The same for n sites one after the other in memory, with the same
+// values, several times faster: the sites are taken a few hundred at a
+// time, one step of the calculation for all of them before the next,
+// in loops that the compiler turns into vector instructions.
+//   x      : (3, n)
+//   weights: (order, 3, n)
+//   grid   : (3, n)
+void site_splines(const BSpline& spline, const real_t invcl[9], const int ms[3], std::size_t n, const real_t* x,
+                  real_t* weights, int* grid);
 
 // |Fourier coefficient of the spline|^2 along one axis of n grid
 // points; splfc has n elements.

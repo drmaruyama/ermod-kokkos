@@ -26,6 +26,12 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     configuration.
     * The self-energy and Green-function steps of the reciprocal-space
     part no longer work out three grid indices per grid point.
+    * Reciprocal space: the spline weights of the sites (solvent, and
+    solute in every insertion) are worked out for many sites at a time,
+    in loops the compiler turns into vector instructions, and with the
+    spline order known to the compiler for orders 2 to 8; six times
+    faster with order 4. On a GPU this part, done on the host, was half
+    of the time of the potential grids of the solute.
 * Performance, on a CPU (Kokkos Serial; the values are the same unless
   noted). With these a run on one core takes about a third of the time
   of ERmod 1.0.5; see "Performance" in README.md.

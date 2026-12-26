@@ -494,6 +494,45 @@ int main() {
     expect(ok, "site_spline: grid point, weights, folding into the cell");
   }
   {
+    // the same for many sites at once (site_splines): the bits of
+    // site_spline, for every order with a routine of its own and one
+    // without, numbers of sites around the block of 256, positions
+    // inside, outside and far from the cell, zeros of either sign
+    const int ms[3] = {12, 10, 16};
+    const R invcl[9] = {R(1.0 / 24), 0, 0, R(-0.004), R(1.0 / 21), 0, R(0.003), R(-0.006), R(1.0 / 27)};
+    std::uint64_t state = 88172645463325252ull;
+    const auto uniform = [&state]() {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      return double(state >> 11) / 9007199254740992.0;
+    };
+    int differ = 0, cases = 0;
+    for (int order = 2; order <= 10; ++order) {
+      const ermod::BSpline sp(order);
+      for (const int n : {1, 3, 255, 256, 257, 700}) {
+        std::vector<R> x(3 * std::size_t(n)), w(std::size_t(order) * 3 * n), w1(order * 3);
+        std::vector<int> g(3 * std::size_t(n));
+        for (auto& v : x) v = R(-80 + 200 * uniform());
+        const R special[] = {R(0), R(-0.0), R(24), R(-24), R(48), R(1e-30), R(-1e-30), R(3e6), R(-3e6), R(23.999999)};
+        for (std::size_t q = 0; q < x.size() && q < sizeof(special) / sizeof(special[0]); ++q) x[(q * 7) % x.size()] = special[q];
+        ermod::site_splines(sp, invcl, ms, std::size_t(n), x.data(), w.data(), g.data());
+        ++cases;
+        bool same = true;
+        for (int i = 0; i < n && same; ++i) {
+          int g1[3];
+          ermod::site_spline(sp, invcl, ms, &x[3 * i], w1.data(), g1);
+          if (std::memcmp(g1, &g[3 * i], sizeof(g1)) != 0) same = false;
+          if (std::memcmp(w1.data(), &w[std::size_t(order) * 3 * i], sizeof(R) * order * 3) != 0) same = false;
+        }
+        if (!same) ++differ;
+      }
+    }
+    char what[160];
+    std::snprintf(what, sizeof(what), "site_splines: the bits of site_spline in %d cases (differ in %d)", cases, differ);
+    expect(differ == 0, what);
+  }
+  {
     // Green's function of smooth PME against the formula written out
     // independently in double precision:
     //   G(m) = exp(-pi^2 m^2 / kappa^2) / (pi V m^2) / (|b1|^2 |b2|^2 |b3|^2),

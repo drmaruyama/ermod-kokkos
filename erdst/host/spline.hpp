@@ -85,6 +85,33 @@ class BSpline {
     for (int k = 0; k < order; ++k) values[k] = data[order - 1 - k];
   }
 
+  // values_all for an order the compiler knows: the same operations in
+  // the same order, hence the same values, with the loops laid out
+  // flat so that the numbers stay in registers and several offsets can
+  // be worked out side by side (site_splines in pme.cpp).
+  template <int Order>
+  static void values_fixed(const real_t u, real_t* values) {
+    real_t data[Order];
+    for (int k = 0; k < Order; ++k) data[k] = 0;
+    data[1] = u;
+    data[0] = real_t(1) - u;
+#if defined(__GNUC__)
+#pragma GCC unroll 32
+#endif
+    for (int k = 3; k <= Order; ++k) {
+      const real_t div = real_t(1) / static_cast<real_t>(k - 1);
+      data[k - 1] = div * u * data[k - 2];
+#if defined(__GNUC__)
+#pragma GCC unroll 32
+#endif
+      for (int l = 1; l <= k - 2; ++l)
+        data[k - l - 1] = div * ((u + static_cast<real_t>(l)) * data[k - l - 2] +
+                                 (static_cast<real_t>(k - l) - u) * data[k - l - 1]);
+      data[0] = div * (real_t(1) - u) * data[0];
+    }
+    for (int k = 0; k < Order; ++k) values[k] = data[Order - 1 - k];
+  }
+
  private:
   // x to a non-negative integer power by repeated squaring
   static real_t ipow(real_t x, int n) {
