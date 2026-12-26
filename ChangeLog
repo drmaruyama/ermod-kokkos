@@ -59,6 +59,15 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * The correlation matrix is updated by whole columns, with loops
     the compiler turns into vector instructions.
 * Performance and reproducibility, on a GPU:
+    * Real space: the pairs of a solute configuration and a solvent
+    molecule within reach of each other are put into a list first, and
+    each listed pair gets a thread, so that threads next to each other
+    have the same to do; 2.7 times faster with a solute of 272 sites.
+    The values are the same.
+    Environment variable ERMOD_SITE_LIST: the sites of the solute
+    within reach are listed too, and each listed site gets a thread;
+    faster again (3.5 times), for 12 bytes of device memory per listed
+    site. The values are the same.
     * The potential grids of the solute configurations (insertions) of
     a frame are made together, with one kernel and one batched
     transform, instead of half a dozen kernels per configuration.

@@ -203,6 +203,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_TIMING` | set: at its end the program prints the wall-clock time of each phase of the calculation (reading, insertion, real space, reciprocal space, accumulation, output, ...); with several processes, the mean over the processes and the largest value among them |
 | `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
 | `ERMOD_LIBM_ERF` | set: on a CPU, the error function of the C library in real space; slower (see below) |
+| `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster, for more memory on the device (see "Performance") |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
 ### The error function on a CPU
@@ -283,7 +284,7 @@ grid 42 x 42 x 42, single precision, on a Sapphire Rapids processor
 |---|---|
 | one process, with `ERMOD_FAST_ERF` | 54 s |
 | four processes (MPI), with `ERMOD_FAST_ERF` | 15 s |
-| one NVIDIA GPU, one process | 4.8 s |
+| one NVIDIA GPU, one process | 4.2 s |
 | for comparison: ERmod 1.0.5 (Intel compiler, MKL), one process | 185 s |
 
 Of the 54 s, 34 s are the real-space part, 10 s the potential grids of
@@ -293,6 +294,19 @@ the reciprocal-space energies.
 Without `ERMOD_FAST_ERF` the real-space part takes 40 s instead of
 34 s. See "When to use `ERMOD_FAST_ERF`" above for what the variable
 changes and how to check it.
+
+On a GPU the real-space part first lists the pairs of a solute
+configuration and a solvent molecule that are within reach of each
+other, and then gives one thread to each listed pair. With the
+environment variable `ERMOD_SITE_LIST` set it also lists, for every
+such pair, the sites of the solute within reach, and gives one thread
+to each listed site. The results are the same, to the last digit. In
+the example the real-space part took 0.35 s without the variable and
+0.26 s with it, of the 4.2 s. The list of sites takes 12 bytes of
+device memory for every listed site, 0.3 GB in the example (22
+million listed sites for the 200 insertions of a frame); the list of
+pairs takes 12 MB. A step that would list more than 96 million sites
+is done without the list of sites.
 
 ## Reproducibility
 

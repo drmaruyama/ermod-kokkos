@@ -46,7 +46,7 @@ many threads.
 
 | Step | Single thread | Many threads |
 |---|---|---|
-| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | the kernel, one thread per solvent molecule |
+| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site |
 | Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, one thread per grid plane |
 | Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | the kernel, one thread per molecule and configuration |
 | Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by pairs of bins |
@@ -69,6 +69,15 @@ Rules these forms follow, learned the hard way:
   floating-point sums): that made runs differ from each other.
 - On a GPU no thread walks through a long array step by step: it is
   far slower there than on the host.
+- On a GPU threads next to each other should have the same to do. A
+  GPU runs its threads in groups of 32 that take as long as their
+  busiest thread; where most threads of a group end early or skip
+  what the others work on, most of the group idles. Putting the work
+  into a list first, and giving a thread to each entry, made the
+  real-space part 2.7 times faster (`real_space_energy_listed`).
+  Sorting the solvent molecules into cells to make that list was tried
+  as well and brought nothing: testing every pair of molecules is a
+  small part of the time.
 - A product and a sum may be fused into one operation by the compiler
   where the processor has it, and compilers differ in where they do so
   (GCC 13 decides differently from GCC 11, and differently for the
@@ -168,6 +177,8 @@ tests, 24 with MPI.
 - `run_<system>_device_paths` : the same runs with the environment
   variable `ERMOD_DEVICE_PATHS=1`, that is with the forms meant for a
   device with many threads (see "Two forms of a step").
+- `run_soln_site_list`, `run_refs_site_list` : the same again with
+  `ERMOD_SITE_LIST=1` in addition.
 
 The kernel tests also compare the two forms of a step, and the ways a
 form can be compiled (several pairs at once or one by one), bit for

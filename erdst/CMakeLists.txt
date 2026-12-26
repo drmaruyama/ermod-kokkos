@@ -213,6 +213,18 @@ foreach(kind soln refs wsys perm fsol wins flex)
 endforeach()
 set_tests_properties(${ERMOD_RUN_TESTS_DEVICE_PATHS} PROPERTIES
   ENVIRONMENT "ERMOD_PLUGINS=${ERMOD_VMDPLUGIN_DIR}/libexec;ERMOD_DEVICE_PATHS=1")
+# And with the sites of the real-space part listed too (ERMOD_SITE_LIST).
+set(ERMOD_RUN_TESTS_SITE_LIST "")
+foreach(kind soln refs)
+  add_test(NAME run_${kind}_site_list
+    COMMAND ${ERMOD_RUN_TEST} -DKIND=${kind}
+      -DWORK=${CMAKE_CURRENT_BINARY_DIR}/run_${kind}_site_list
+      -DREFERENCE=${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/${ERMOD_TEST_REFERENCE}/${kind}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_erdst.cmake)
+  list(APPEND ERMOD_RUN_TESTS_SITE_LIST run_${kind}_site_list)
+endforeach()
+set_tests_properties(${ERMOD_RUN_TESTS_SITE_LIST} PROPERTIES
+  ENVIRONMENT "ERMOD_PLUGINS=${ERMOD_VMDPLUGIN_DIR}/libexec;ERMOD_DEVICE_PATHS=1;ERMOD_SITE_LIST=1")
 
 if(ERMOD_ENABLE_MPI)
   # the solution system must not depend on the number of processes

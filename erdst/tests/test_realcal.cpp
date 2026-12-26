@@ -40,8 +40,10 @@ extern "C" {
 void ermod_realcal_set_pretest(int mode);
 void ermod_realcal_set_erf(int choice);
 void ermod_realcal_set_pick(int method);
-void ermod_realcal_set_list(int way, int per_cell);
+void ermod_realcal_set_list(int way);
 std::int64_t ermod_realcal_listed();
+std::int64_t ermod_realcal_listed_sites();
+void ermod_realcal_set_site_limit(std::int64_t n);
 std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext,
@@ -525,62 +527,61 @@ int main(int argc, char** argv) {
           }
           const std::int64_t pairs = static_cast<std::int64_t>(slvmax) * ncolumn;
 
-          // The trial with lists (ERMOD_REALCAL_LIST): pairs of
-          // molecules listed by testing all of them (1) or through
-          // cells (2), and the sites listed too (3, 4); the cells with
-          // 16 and with 2 molecules each. Same bits as with every pair
-          // looked at; through cells a pair out of reach is not
-          // visited, so that a negative zero stays one there: zero is
-          // added to both sides before they are compared. Every way
-          // must list the pairs the kernel does not leave out.
+          // The forms for a device with many threads: the kernel over
+          // all pairs with the test of the spheres (0), the pairs of
+          // molecules within reach listed first (1), and the sites
+          // listed too (2), and the sites asked for but too many for
+          // the list (3: the call is then done with the list of pairs).
+          // Same bits as with every pair looked at; the lists must
+          // hold the pairs the kernel does not leave out, and sites
+          // only where they are asked for and fit.
           {
             const std::int64_t expect = pairs - skipped - (refs ? 0 : ncolumn);  // less the solute itself
             int list_differ = 0, list_wrong = 0;
-            for (int way = 1; way <= 4; ++way)
-              for (int per_cell = 16; per_cell >= 2; per_cell -= 14) {
-                if (way % 2 == 1 && per_cell != 16) continue;
-                auto d_uv = to_device("uvengy", start);
-                ermod_realcal_set_list(way, per_cell);
-                switch (kernel) {
-                  case SOLN:
-                    ermod_realcal_soln(&p, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
-                                       d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
-                                       d_ljtype.data(), d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(),
-                                       d_uv.data());
-                    break;
-                  case REFS:
-                    ermod_realcal_refs(&p, tagslt, nins, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
-                                       d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(),
-                                       d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
-                    break;
-                  default:
-                    ermod_realcal_bare(&p, tagslt, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
-                                       d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(),
-                                       d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
-                    break;
-                }
-                ermod_realcal_set_list(0, 16);
-                if (ermod_realcal_listed() != expect) ++list_wrong;
-                std::vector<R> listed(start.size());
-                Kokkos::deep_copy(ermod::FortranView<R*>(listed.data(), listed.size()), d_uv);
-                const bool through_cells = (way % 2 == 0);
-                for (std::size_t q = 0; q < start.size(); ++q) {
-                  R mine = listed[q], theirs = got[0][q];
-                  if (through_cells) {
-                    volatile R zero = 0;
-                    mine = mine + zero;
-                    theirs = theirs + zero;
-                  }
-                  if (std::memcmp(&mine, &theirs, sizeof(R)) != 0) ++list_differ;
-                }
+            std::int64_t sites = 0;
+            for (int way = 0; way <= 3; ++way) {
+              auto d_uv = to_device("uvengy", start);
+              ermod_realcal_set_list(way == 3 ? 2 : way);
+              if (way == 3) ermod_realcal_set_site_limit(1);
+              switch (kernel) {
+                case SOLN:
+                  ermod_realcal_soln(&p, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                     d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
+                                     d_ljtype.data(), d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(),
+                                     d_uv.data());
+                  break;
+                case REFS:
+                  ermod_realcal_refs(&p, tagslt, nins, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                     d_mbi.data(), d_numsite.data(), d_ljtype.data(), d_charge.data(), d_pos.data(),
+                                     d_eps.data(), d_sg2.data(), d_uv.data());
+                  break;
+                default:
+                  ermod_realcal_bare(&p, tagslt, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
+                                     d_tagpt.data(), d_mbi.data(), d_numsite.data(), d_ljtype.data(),
+                                     d_charge.data(), d_pos.data(), d_eps.data(), d_sg2.data(), d_uv.data());
+                  break;
               }
+              ermod_realcal_set_list(-1);
+              ermod_realcal_set_site_limit(0);
+              if (way >= 1 && ermod_realcal_listed() != expect) ++list_wrong;
+              if ((way == 1 || way == 3) && ermod_realcal_listed_sites() != 0) ++list_wrong;
+              if (way == 2) {
+                sites = ermod_realcal_listed_sites();
+                // every listed pair has at least no site, at most all
+                if (sites <= 0 || sites > expect * ismax) ++list_wrong;
+              }
+              std::vector<R> listed(start.size());
+              Kokkos::deep_copy(ermod::FortranView<R*>(listed.data(), listed.size()), d_uv);
+              for (std::size_t q = 0; q < start.size(); ++q)
+                if (std::memcmp(&listed[q], &got[0][q], sizeof(R)) != 0) ++list_differ;
+            }
             const bool list_ok = (list_differ == 0) && (list_wrong == 0);
             if (!list_ok) ++nfail;
             if (!list_ok || trial == 0)
-              std::printf("listed    %-5s cell=%d  pairs listed %5lld  lists that differ from it %d  elements that "
-                          "differ %d  %s\n",
-                          kernel_name[kernel], geom, static_cast<long long>(expect), list_wrong, list_differ,
-                          list_ok ? "ok" : "FAIL");
+              std::printf("listed    %-5s cell=%d  pairs listed %5lld of %5lld  sites listed %6lld  lists that are "
+                          "wrong %d  elements that differ %d  %s\n",
+                          kernel_name[kernel], geom, static_cast<long long>(expect), static_cast<long long>(pairs),
+                          static_cast<long long>(sites), list_wrong, list_differ, list_ok ? "ok" : "FAIL");
           }
           // in a periodic cell this large most molecules are out of reach
           const bool ok = (differ == 0) && (interacting > 0) && (skipped > 0) && (skipped < pairs) &&
