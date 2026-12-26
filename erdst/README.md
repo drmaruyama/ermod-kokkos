@@ -47,7 +47,7 @@ many threads.
 | Step | Single thread | Many threads |
 |---|---|---|
 | Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site |
-| Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, one thread per grid plane |
+| Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, the charges spread by one thread per row of a grid |
 | Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | `gather_energy_woven`: the grids of 16 configurations woven into one array, one thread per molecule and 16 configurations (fewer than 16: the kernel, one thread per molecule and configuration) |
 | Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by pairs of bins |
 | Bins of the energies (`kokkos/engproc.cpp`) | found on the host | found by a kernel |
@@ -68,7 +68,10 @@ Rules these forms follow, learned the hard way:
   result cannot depend on their order (whole numbers; never
   floating-point sums): that made runs differ from each other.
 - On a GPU no thread walks through a long array step by step: it is
-  far slower there than on the host.
+  far slower there than on the host. Many threads with little to do
+  each are what it does fastest: spreading the charges of the solute
+  took a fifth of the time with one thread per row of a grid in place
+  of one per plane (`spread_on_row`).
 - On a GPU threads next to each other should have the same to do. A
   GPU runs its threads in groups of 32 that take as long as their
   busiest thread; where most threads of a group end early or skip
@@ -194,6 +197,13 @@ The kernel tests also compare the two forms of a step, and the ways a
 form can be compiled (several pairs at once or one by one), bit for
 bit; functions named `ermod_..._set_...` choose among them for that
 purpose only.
+
+With the environment variable `ERMOD_GRID_TIMING` set, the making of
+the potential grids of the solute on a device reads the clock after
+each of its steps (spline weights, spreading, the two transforms and
+the rest), waiting for the device first, and prints the sums to
+standard error at the end of the run. It is how the two largest steps
+were found; the results are the same with and without it.
 
 After a change that is meant to alter results, the references are
 renewed by copying `aveuv.tt`, `weight_*`, `uvrange.tt` and `flcuv.tt`

@@ -45,7 +45,7 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
                                 int numatm, const int* tagslt_host, const R* splval_host, const int* grdval_host,
                                 const int* mol_begin_index, const R* charge, R* cnvslt, const R* engfac,
                                 R* self_energy_host);
-void ermod_recpcal_set_spread_trial(int way);
+void ermod_recpcal_set_spread_rows(int rows);
 R ermod_recpcal_solute_grid(void* plan_r2c, void* plan_c2r, int cnt, int tagslt,
                             int stmax, int splodr, int ms1, int ms2, int ms3,
                             int nummol, int numatm, const R* splval_host,
@@ -80,7 +80,7 @@ int fmod_pos(int x, int m) { return ((x % m) + m) % m; }
 
 // the grids with the charges spread in the two ways of a single thread
 int spread_cases = 0, spread_differ = 0;
-int spread_trial_cases = 0, spread_trial_differ[3] = {0, 0, 0};
+int spread_rows_cases = 0, spread_rows_differ = 0;
 
 }  // namespace
 
@@ -258,30 +258,28 @@ int main(int argc, char** argv) {
         auto h_cnvslt = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_cnvslt);
 
         // the grids made together (ermod_recpcal_solute_grids), with
-        // the spreading as it is and in its two trial forms
-        // (ERMOD_SPREAD_TRIAL): the same bits, in the grids and in the
-        // self-energies
+        // the charges spread by rows (as a device does) and by planes:
+        // the same bits, in the grids and in the self-energies
         {
           std::vector<int> tags(maxdst);
           for (int cnt = 1; cnt <= maxdst; ++cnt) tags[cnt - 1] = refs ? tagslt : sltlist[cnt - 1];
-          std::vector<R> grids_of[3], self_of[3];
-          for (int way = 0; way < 3; ++way) {
+          std::vector<R> grids_of[2], self_of[2];
+          for (int rows = 0; rows < 2; ++rows) {
             ermod::DeviceView<R*> d_together("cnvslt_together", std::size_t(ngrid) * maxdst);
-            self_of[way].assign(maxdst, R(0));
+            self_of[rows].assign(maxdst, R(0));
             ermod_recpcal_clear_grids(ms1, ms2, ms3, maxdst, d_together.data());
-            ermod_recpcal_set_spread_trial(way);
+            ermod_recpcal_set_spread_rows(rows);
             ermod_recpcal_solute_grids(1, maxdst, stmax, splodr, ms1, ms2, ms3, nummol, numatm, tags.data(),
                                        splval.data(), grdval.data(), d_mbi.data(), d_charge.data(), d_together.data(),
-                                       d_engfac.data(), self_of[way].data());
-            ermod_recpcal_set_spread_trial(0);
-            grids_of[way].resize(std::size_t(ngrid) * maxdst);
-            Kokkos::deep_copy(ermod::FortranView<R*>(grids_of[way].data(), grids_of[way].size()), d_together);
+                                       d_engfac.data(), self_of[rows].data());
+            ermod_recpcal_set_spread_rows(1);
+            grids_of[rows].resize(std::size_t(ngrid) * maxdst);
+            Kokkos::deep_copy(ermod::FortranView<R*>(grids_of[rows].data(), grids_of[rows].size()), d_together);
           }
-          ++spread_trial_cases;
-          for (int way = 1; way < 3; ++way)
-            if (std::memcmp(grids_of[0].data(), grids_of[way].data(), grids_of[0].size() * sizeof(R)) != 0 ||
-                std::memcmp(self_of[0].data(), self_of[way].data(), self_of[0].size() * sizeof(R)) != 0)
-              ++spread_trial_differ[way];
+          ++spread_rows_cases;
+          if (std::memcmp(grids_of[0].data(), grids_of[1].data(), grids_of[0].size() * sizeof(R)) != 0 ||
+              std::memcmp(self_of[0].data(), self_of[1].data(), self_of[0].size() * sizeof(R)) != 0)
+            ++spread_rows_differ;
         }
 
         // the grids once more with the charges spread by the kernel
@@ -335,10 +333,9 @@ int main(int argc, char** argv) {
     std::printf("charges spread by the loop and by the kernel, %d cases: bits differ in %d  %s\n", spread_cases,
                 spread_differ, spread_differ == 0 ? "ok" : "FAIL");
     if (spread_differ != 0) ++nfail;
-    std::printf("grids made together, spreading in the trial forms 1 and 2, %d cases: bits differ in %d and %d  %s\n",
-                spread_trial_cases, spread_trial_differ[1], spread_trial_differ[2],
-                spread_trial_differ[1] + spread_trial_differ[2] == 0 ? "ok" : "FAIL");
-    if (spread_trial_differ[1] + spread_trial_differ[2] != 0) ++nfail;
+    std::printf("grids made together, charges spread by rows and by planes, %d cases: bits differ in %d  %s\n",
+                spread_rows_cases, spread_rows_differ, spread_rows_differ == 0 ? "ok" : "FAIL");
+    if (spread_rows_differ != 0) ++nfail;
 
     // ---- the ways to gather the energies (ermod_recpcal_set_gather):
     // the kernel with one thread per slot and molecule (1), with

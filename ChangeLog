@@ -82,6 +82,8 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * The potential grids of the solute configurations (insertions) of
     a frame are made together, with one kernel and one batched
     transform, instead of half a dozen kernels per configuration.
+    The charges are spread with one thread per row of a grid; with
+    one per plane this step took five times as long.
     * The charges of the solute are spread over the grid in a fixed
     order. Before, the order depended on how the threads happened to
     run, and with a solute of more than a few dozen sites the last

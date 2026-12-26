@@ -109,56 +109,33 @@ KOKKOS_INLINE_FUNCTION void spread_on_plane(const Grid& grid, const int plane, c
   }
 }
 
-// ---------------------------------------------------------------------
-// Trial: other forms of the spreading for the grids made together
-// (ermod_recpcal_solute_grids), chosen with the environment variable
-// ERMOD_SPREAD_TRIAL. Without it nothing here is used.
+// The same with one thread per row of a plane, for the grids made
+// together on a device (ermod_recpcal_solute_grids).
 //
-// With one thread per plane of a grid, a GPU has few threads (the
-// planes of the grids of a block) and each has a long way to go: all
-// the sites, four remainders for each to see whether it touches the
-// plane, and for a site that does, two more for every grid point.
-//
-//   1  one thread per plane as before, with less to do for a site: one
-//      remainder tells whether the site touches the plane and with
-//      which of its weights (spread_on_plane_quick);
-//   2  one thread per row of a plane (spread_on_row): far more threads,
-//      each with that one remainder for a site, one more for the few
-//      sites that touch the plane, and the grid points of its row to
-//      add to.
+// With one thread per plane a GPU has few threads (the planes of the
+// grids of a block), and each has a long way to go: all the sites,
+// four remainders for each to see whether it touches the plane, and
+// for a site that does, two more for every grid point. Few threads
+// with much to do one thing after the other is what a GPU does
+// slowest. Here a thread has one row: one remainder a site tells
+// whether the site touches the plane and with which of its weights,
+// one more, for the few sites that do, the same for the row, and then
+// there are the grid points of the row to add to. Measured on a GPU
+// with 200 grids of 42 x 42 x 42 and 272 sites: 0.034 s in place of
+// 0.180 s for 100 frames (and 0.053 s with one thread per plane and
+// the one remainder a site).
 //
 // A grid point still has one writer, which goes through the sites in
-// order: the terms and their order are those of spread_on_plane. Both
-// forms need a spline order no larger than the grid along the second
-// and third axes, so that a site touches a plane, and a row, with one
-// weight only.
-int& spread_trial() {
-  static int way = [] {
-    const char* env = std::getenv("ERMOD_SPREAD_TRIAL");
-    if (env == nullptr || env[0] == '\0') return 0;
-    const int v = std::atoi(env);
-    return (v >= 1 && v <= 2) ? v : 0;
-  }();
-  return way;
-}
-
-template <class Grid, class Spline, class Point, class Charge>
-KOKKOS_INLINE_FUNCTION void spread_on_plane_quick(const Grid& grid, const int plane, const int stmax, const int splodr,
-                                                  const int ms1, const int ms2, const int ms3, const Spline& splval,
-                                                  const Point& grdval, const Charge& charge, const int ati0) {
-  for (int sid = 0; sid < stmax; ++sid) {
-    const int cg3 = wrap(grdval(2, sid) - plane, ms3);
-    if (cg3 >= splodr) continue;
-    const real_t chr = charge(ati0 + sid);
-    for (int cg2 = 0; cg2 < splodr; ++cg2) {
-      const int rc2 = wrap(grdval(1, sid) - cg2, ms2);
-      for (int cg1 = 0; cg1 < splodr; ++cg1) {
-        const int rc1 = wrap(grdval(0, sid) - cg1, ms1);
-        const real_t factor = chr * splval(cg1, 0, sid) * splval(cg2, 1, sid) * splval(cg3, 2, sid);
-        grid(rc1, rc2, plane) += factor;
-      }
-    }
-  }
+// order: the terms and their order are those of spread_on_plane. This
+// needs a spline order no larger than the grid along the second and
+// third axes, so that a site touches a plane, and a row, with one
+// weight only; otherwise spread_on_plane is used.
+//
+// 1: by rows where that is possible (the default), 0: by planes; 0 is
+// for the tests.
+int& spread_by_rows() {
+  static int rows = 1;
+  return rows;
 }
 
 template <class Grid, class Spline, class Point, class Charge>
@@ -1080,10 +1057,10 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   complex_t* const rcp_p = scratch.rcp_batch.data();
   lap(GridTimes::to_device);
 
-  // ---- 1. spread the charges: one thread per plane of the grid of
-  // every slot (see spread_on_plane), or a trial form
-  const int trial = (splodr <= ms2 && splodr <= ms3) ? spread_trial() : 0;
-  if (trial == 2) {
+  // ---- 1. spread the charges: one thread per row of every plane of
+  // the grid of every slot (see spread_on_row), or per plane where
+  // that cannot be done (see spread_on_plane)
+  if (spread_by_rows() != 0 && splodr <= ms2 && splodr <= ms3) {
     const std::int64_t rows = static_cast<std::int64_t>(ms2) * ms3;
     Kokkos::parallel_for(
         "ermod::recpcal::spread_rows_batch",
@@ -1100,9 +1077,9 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
           spread_on_row(SlotOf<Grids>{grids, b}, plane, row, stmax, splodr, ms1, ms2, ms3, SlotOf<Splines>{splval, b},
                         SlotOf<Points>{grdval, b}, charge, ati0);
         });
-  } else if (trial == 1) {
+  } else {
     Kokkos::parallel_for(
-        "ermod::recpcal::spread_planes_quick_batch",
+        "ermod::recpcal::spread_planes_batch",
         Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, static_cast<std::int64_t>(nbatch) * ms3),
         KOKKOS_LAMBDA(const std::int64_t idx) {
           const int b = static_cast<int>(idx / ms3);
@@ -1111,23 +1088,9 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
           using Grids = ResidentView<real_t****>;
           using Splines = ermod::DeviceView<const real_t****>;
           using Points = ermod::DeviceView<const int***>;
-          spread_on_plane_quick(SlotOf<Grids>{grids, b}, plane, stmax, splodr, ms1, ms2, ms3,
-                                SlotOf<Splines>{splval, b}, SlotOf<Points>{grdval, b}, charge, ati0);
+          spread_on_plane(SlotOf<Grids>{grids, b}, plane, stmax, splodr, ms1, ms2, ms3, SlotOf<Splines>{splval, b},
+                          SlotOf<Points>{grdval, b}, charge, ati0);
         });
-  } else {
-  Kokkos::parallel_for(
-      "ermod::recpcal::spread_planes_batch",
-      Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, static_cast<std::int64_t>(nbatch) * ms3),
-      KOKKOS_LAMBDA(const std::int64_t idx) {
-        const int b = static_cast<int>(idx / ms3);
-        const int plane = static_cast<int>(idx - static_cast<std::int64_t>(b) * ms3);
-        const int ati0 = mol_begin_index(tagslt(b) - 1) - 1;
-        using Grids = ResidentView<real_t****>;
-        using Splines = ermod::DeviceView<const real_t****>;
-        using Points = ermod::DeviceView<const int***>;
-        spread_on_plane(SlotOf<Grids>{grids, b}, plane, stmax, splodr, ms1, ms2, ms3, SlotOf<Splines>{splval, b},
-                        SlotOf<Points>{grdval, b}, charge, ati0);
-      });
   }
   lap(GridTimes::spread);
 
@@ -1210,9 +1173,9 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
 // for the tests: how a single thread spreads the charges (see
 // spread_method)
 void ermod_recpcal_set_spread(int method) { spread_method() = method; }
-// for the tests: the trial forms of the spreading for the grids made
-// together (see spread_trial)
-void ermod_recpcal_set_spread_trial(int way) { spread_trial() = (way >= 1 && way <= 2) ? way : 0; }
+// for the tests: the charges of the grids made together spread by rows
+// (1, the default) or by planes (0); see spread_by_rows
+void ermod_recpcal_set_spread_rows(int rows) { spread_by_rows() = (rows != 0) ? 1 : 0; }
 
 // for the tests: how the energies are gathered (see gather_method)
 void ermod_recpcal_set_gather(int method) { gather_method() = method; }
