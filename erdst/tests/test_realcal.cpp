@@ -539,10 +539,11 @@ int main(int argc, char** argv) {
             const std::int64_t expect = pairs - skipped - (refs ? 0 : ncolumn);  // less the solute itself
             int list_differ = 0, list_wrong = 0;
             std::int64_t sites = 0;
-            for (int way = 0; way <= 4; ++way) {
+            for (int way = 0; way <= 5; ++way) {
               auto d_uv = to_device("uvengy", start);
-              // 4: the trial with the pairs in the order of their number of sites
-              ermod_realcal_set_list(way == 3 ? 2 : (way == 4 ? 3 : way));
+              // 4 and 5: the trial with the pairs in the order of their
+              // number of sites, overall and within each configuration
+              ermod_realcal_set_list(way == 3 ? 2 : (way >= 4 ? way - 1 : way));
               if (way == 3) ermod_realcal_set_site_limit(1);
               switch (kernel) {
                 case SOLN:

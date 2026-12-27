@@ -1000,15 +1000,34 @@ bool site_list_wanted() {
 // with 12 bytes of memory per listed site; the mask takes one bit per
 // site of the solute for every listed pair.
 //
+// Measured on a GPU, that order made the energies slower, not faster
+// (0.37 s against 0.29 s with the list of pairs alone and 0.07 s with
+// the list of sites, for the same pair energies). What the order by
+// the number of sites alone takes away is that neighbours read the
+// same memory: in the list of pairs they have the same solute
+// configuration, in the list of sites the same pair of molecules;
+// ordered by the number of sites, every thread of a group reads the
+// coordinates of another configuration. Hence the second form of the
+// trial: the pairs of one configuration stay together and are put in
+// the order of the number of sites among themselves.
+//
 // The measurement: every step waits for the device before the clock is
 // read, and the sums are printed at the end of the run.
 bool env_set(const char* name) {
   const char* env = std::getenv(name);
   return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
 }
-bool real_trial() {
-  static const bool on = env_set("ERMOD_REAL_TRIAL");
-  return on;
+// 1: the listed pairs in the order of their number of sites; 2: in
+// that order within each solute configuration, the configurations one
+// after the other
+int real_trial() {
+  static const int way = [] {
+    const char* env = std::getenv("ERMOD_REAL_TRIAL");
+    if (env == nullptr || env[0] == '\0') return 0;
+    const int v = std::atoi(env);
+    return (v >= 1 && v <= 2) ? v : 0;
+  }();
+  return way;
 }
 bool real_timing() {
   static const bool on = env_set("ERMOD_REAL_TIMING");
@@ -1106,7 +1125,12 @@ bool real_space_energy_listed(const int way, const ermod::PairParams& p, const P
   const ResidentView<const real_t**> ljlensq_mat(ljlensq_mat_p, size.ljtype_max, size.ljtype_max);
   const ResidentView<real_t**> uvengy(uvengy_p, slvmax, layout.cnt_end);
 
-  const bool sites_wanted = (way == 2), by_count = (way == 3);
+  const bool sites_wanted = (way == 2);
+  // the trial: 3 = in the order of the number of sites, 4 = in that
+  // order within each configuration (if the buckets can be numbered)
+  const bool by_count = (way == 3 || way == 4);
+  const bool within_configuration =
+      (way == 4) && static_cast<std::int64_t>(ncnt) * (ismax + 1) + 1 <= std::numeric_limits<int>::max() / 2;
 
   // for ERMOD_REAL_TIMING: the time since the last lap goes to a step
   const bool timing = real_timing();
@@ -1156,11 +1180,15 @@ bool real_space_energy_listed(const int way, const ermod::PairParams& p, const P
   // of their number
   if (by_count) {
     const int words = (ismax + 31) / 32;
+    // a bucket for every number of sites, 0 to ismax, of every
+    // configuration or of all together
+    const int per_configuration = ismax + 1;
+    const int nbucket = (within_configuration ? ncnt : 1) * per_configuration;
     Lists::grow(L.site_count, "ermod::realcal::site_count", npairs);
     Lists::grow(L.order, "ermod::realcal::pair_order", npairs);
-    Lists::grow(L.bucket, "ermod::realcal::count_bucket", static_cast<std::size_t>(ismax) + 2);
-    Lists::grow(L.bucket_first, "ermod::realcal::count_bucket_first", static_cast<std::size_t>(ismax) + 2);
-    Lists::grow(L.bucket_fill, "ermod::realcal::count_bucket_fill", static_cast<std::size_t>(ismax) + 2);
+    Lists::grow(L.bucket, "ermod::realcal::count_bucket", static_cast<std::size_t>(nbucket) + 1);
+    Lists::grow(L.bucket_first, "ermod::realcal::count_bucket_first", static_cast<std::size_t>(nbucket) + 1);
+    Lists::grow(L.bucket_fill, "ermod::realcal::count_bucket_fill", static_cast<std::size_t>(nbucket) + 1);
     if (L.mask.extent(0) != static_cast<std::size_t>(words) || L.mask.extent(1) < static_cast<std::size_t>(npairs)) {
       L.mask = ermod::DeviceView<unsigned**>();
       L.mask = ermod::DeviceView<unsigned**>(
@@ -1198,11 +1226,11 @@ bool real_space_energy_listed(const int way, const ermod::PairParams& p, const P
             mask(w, e) = bits;
           }
           site_count(e) = n;
-          Kokkos::atomic_fetch_add(&bucket(n), 1);
+          Kokkos::atomic_fetch_add(&bucket((within_configuration ? c * per_configuration : 0) + n), 1);
         });
     lap(RealTimes::count);
     Kokkos::parallel_scan(
-        "ermod::realcal::count_bucket_first", Range(0, ismax + 2),
+        "ermod::realcal::count_bucket_first", Range(0, nbucket + 1),
         KOKKOS_LAMBDA(const int b, int& sum, const bool final) {
           if (final) bucket_first(b) = sum;
           sum += bucket(b);
@@ -1210,8 +1238,8 @@ bool real_space_energy_listed(const int way, const ermod::PairParams& p, const P
     Kokkos::parallel_for(
         "ermod::realcal::pair_order", Range(0, npairs),
         KOKKOS_LAMBDA(const int e) {
-          const int n = site_count(e);
-          order(bucket_first(n) + Kokkos::atomic_fetch_add(&bucket_fill(n), 1)) = e;
+          const int b = (within_configuration ? (pair(e) / slvmax) * per_configuration : 0) + site_count(e);
+          order(bucket_first(b) + Kokkos::atomic_fetch_add(&bucket_fill(b), 1)) = e;
         });
     lap(RealTimes::order);
 
@@ -1537,7 +1565,7 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
   one_thread = std::is_same_v<ermod::ExecSpace, Kokkos::Serial> && !ermod::many_thread_paths();
 #endif
   int listed = list_forced();
-  if (listed < 0) listed = one_thread ? 0 : (site_list_wanted() ? 2 : (real_trial() ? 3 : 1));
+  if (listed < 0) listed = one_thread ? 0 : (site_list_wanted() ? 2 : (real_trial() != 0 ? 2 + real_trial() : 1));
   if (pretest && listed != 0)
     done = real_space_energy_listed(listed, p, layout, size, slvmax, ismax, mol_begin_index_p, numsite_p,
                                     ljtype_p, charge_p, sitepos_p, ljene_mat_p, ljlensq_mat_p, uvengy_p,
@@ -1686,10 +1714,11 @@ std::int64_t ermod_realcal_skipped() { return pretest_skipped(); }
 
 // For the tests: what is put into lists before the energies are worked
 // out (see list_forced), 0 = nothing, 1 = the pairs of molecules, 2 =
-// the sites too, 3 = the trial with the pairs in the order of their
-// number of sites, negative = as the program decides; and the numbers
-// of pairs and of sites the last call listed.
-void ermod_realcal_set_list(int way) { list_forced() = (way >= 0 && way <= 3) ? way : -1; }
+// the sites too, 3 and 4 = the trial with the pairs in the order of
+// their number of sites (4: within each configuration), negative = as
+// the program decides; and the numbers of pairs and of sites the last
+// call listed.
+void ermod_realcal_set_list(int way) { list_forced() = (way >= 0 && way <= 4) ? way : -1; }
 // For the tests: the most sites listed in one call (0: as it was).
 void ermod_realcal_set_site_limit(std::int64_t n) {
   static const std::int64_t usual = site_limit();
