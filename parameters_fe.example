@@ -6,7 +6,9 @@ numdiv = 10,      ! Number of division for statistics, usually set equal to nums
 
 uvread = "yes",   ! "not" if average solute-solvent energy is calculated from engsln, instead of aveuv.tt
 slfslt = "yes",   ! "not" if the solute self energy is not read
-infchk = "yes",   ! Enable error analysis for the logarithmic-mesh part
+infchk = "not",   ! "yes" for the error analysis of the logarithmic-mesh part (then numprm = 5)
+pickgr = 1,       ! Results are those of the energy bins as they are (not merged)
+numprm = 2,       ! Bins as they are and merged by two; the difference is the mesh error
 inptemp = 300,    ! Input Temperature in Kelvin
 mesherr = 0.1,    ! Maximum mesh error tolerance without producing a warning
 /
