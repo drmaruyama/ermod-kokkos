@@ -324,6 +324,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
 | `ERMOD_LIBM_ERF` | set: the error function of the C library, in real space on a CPU and in the self-energy of the solute on every device; slower (see below) |
 | `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster for a large solute, for more memory on the device; same results (see below) |
+| `ERMOD_READ_AHEAD` | `1` or `0`: a second thread reads the configurations of the trajectory ahead, or not. By default it does on a GPU and does not on a CPU (see "Reading ahead" below). Same results |
 | `ERMOD_HOST_ISA` | `generic`, `avx2` or `avx512`: the instructions the loops of the host side use, if the processor has them. By default the widest it has, named in the first line the program prints (`host loops: ...`). Same results with all three; for comparisons |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
@@ -427,6 +428,22 @@ what a GPU does fastest.
   listed pair. It does so up to 4 million of these (listed pairs times
   sites of the solute), which takes 16 MB at most. Same results.
 - On a CPU (Kokkos Serial) the variable has no effect.
+
+### Reading ahead
+
+Reading a configuration from the trajectory and unpacking it is work
+of the host alone: 0.8 ms for the 30000 atoms of a frame of an XTC
+file, a third of a solution run on a GPU when it is done between the
+steps of the calculation. On a GPU a second thread of the first
+process therefore reads the configurations ahead, at most two for every
+process, while the calculation goes on with those read before. The
+results are the same.
+
+On a CPU, where every core has a process of its own to run, it is off.
+`ERMOD_READ_AHEAD=1` and `ERMOD_READ_AHEAD=0` ask for it or against
+it. With `ERMOD_TIMING`, "reading the configurations" is then the time
+the calculation waited for a configuration, and a line under the table
+gives the time the second thread took.
 
 ## Performance
 

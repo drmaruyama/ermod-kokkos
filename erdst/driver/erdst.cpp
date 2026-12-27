@@ -24,12 +24,16 @@
 // kept by kokkos/device_data.cpp.
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "accumulate.hpp"
@@ -257,6 +261,118 @@ T* dev(std::vector<T>& v) {
 
 // ============================================================ the run
 
+// Reading ahead: a second thread reads the configurations of the
+// trajectory, in their order, while the first one works on those read
+// before. Reading and unpacking a configuration is work of the host
+// alone (0.8 ms for 30000 atoms of an XTC file), during which a device
+// would wait; with this it does not.
+//
+// The thread reads the given number of configurations, or up to the
+// first one that cannot be read, and holds at most "capacity" of them
+// at a time. What the first thread takes out is what a call of
+// SystemReader::next at that place would have given, the status
+// included: the results are the same.
+//
+// While it reads, the thread holds the mutex "files": whoever reads
+// another trajectory through the plugins meanwhile takes it too.
+class ReadAhead {
+ public:
+  struct Frame {
+    std::vector<real_t> pos;
+    real_t cell[9] = {};
+    real_t weight = 0;
+    int status = 0;
+  };
+
+  ~ReadAhead() { finish(); }
+  bool running() const { return started_; }
+
+  void start(SystemReader& reader, std::mutex& files, const int natom, const long total, const int capacity) {
+    if (started_) return;
+    started_ = true;
+    capacity_ = static_cast<std::size_t>(capacity > 1 ? capacity : 1);
+    thread_ = std::thread([this, &reader, &files, natom, total] {
+      for (long n = 0; n < total; ++n) {
+        Frame f;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (!spare_.empty()) {
+            f.pos.swap(spare_.back());
+            spare_.pop_back();
+          }
+        }
+        f.pos.resize(static_cast<std::size_t>(3) * natom);
+        {
+          std::lock_guard<std::mutex> lock(files);
+          const auto t0 = std::chrono::steady_clock::now();
+          f.status = static_cast<int>(reader.next(natom, f.pos.data(), f.cell, f.weight));
+          const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          std::lock_guard<std::mutex> lock2(mutex_);
+          seconds_ += dt;
+        }
+        const bool last = (f.status != 0);
+        {
+          std::unique_lock<std::mutex> lock(mutex_);
+          room_.wait(lock, [this] { return queue_.size() < capacity_ || stop_; });
+          if (stop_) break;
+          queue_.push_back(std::move(f));
+        }
+        filled_.notify_one();
+        if (last) break;
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        done_ = true;
+      }
+      filled_.notify_all();
+    });
+  }
+
+  // The next configuration; waits for it. used: an array the caller
+  // has no use for any more, to be filled again (may be empty).
+  // False if there is none left to come.
+  bool next(Frame& out, std::vector<real_t>& used) {
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      filled_.wait(lock, [this] { return !queue_.empty() || done_; });
+      if (queue_.empty()) return false;
+      if (!used.empty()) spare_.push_back(std::move(used));
+      used.clear();
+      out = std::move(queue_.front());
+      queue_.pop_front();
+    }
+    room_.notify_one();
+    return true;
+  }
+
+  // The thread is told to stop and waited for.
+  void finish() {
+    if (!thread_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    room_.notify_all();
+    thread_.join();
+  }
+
+  // seconds the thread has spent reading
+  double seconds() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return seconds_;
+  }
+
+ private:
+  std::thread thread_;
+  std::mutex mutex_;
+  std::condition_variable filled_, room_;
+  std::deque<Frame> queue_;
+  std::vector<std::vector<real_t>> spare_;
+  std::size_t capacity_ = 2;
+  double seconds_ = 0;
+  bool started_ = false, done_ = false, stop_ = false;
+};
+
 class Erdst {
  public:
   Erdst() { run_settings = &p_; }
@@ -299,6 +415,20 @@ class Erdst {
   SystemReader system_{history_frames_, p_};
   SoluteReader solute_{solute_frames_, p_, ref_};
   Permutation permutation_;
+  // Reading ahead (class ReadAhead), on process 0. By default where
+  // the kernels run on a device with many threads, where a host
+  // processor is free for it; not with one process per processor core
+  // on the host. Environment variable ERMOD_READ_AHEAD: 1 or 0 asks
+  // for it or against it.
+  bool read_ahead_ = [] {
+    const char* env = std::getenv("ERMOD_READ_AHEAD");
+    if (env != nullptr && env[0] != '\0') return !(env[0] == '0' && env[1] == '\0');
+    return ermod_many_thread_paths() != 0;
+  }();
+  long frames_total_ = 0;      // configurations the run takes from the trajectory
+  std::mutex trajectory_files_;  // held while a trajectory is read through the plugins
+  ReadAhead reader_;
+  std::vector<real_t> frame_pos_, frame_read_;  // a configuration as read, kept between calls
   // flcuv.tt or progress.tt
   ProgressFile progress_;
 
@@ -657,14 +787,30 @@ int Erdst::getconf_parallel(const int maxread) {
   const int nread = std::min(nprocs_, maxread);
   if (myrank_ >= nread) return nread;
 
-  std::vector<real_t> pos(static_cast<std::size_t>(3) * natom);
+  std::vector<real_t>& pos = frame_pos_;
+  pos.resize(static_cast<std::size_t>(3) * natom);
   real_t cell[9] = {}, weight[1] = {0};
   if (myrank_ == 0) {
-    std::vector<real_t> readpos(static_cast<std::size_t>(3) * natom);
+    if (read_ahead_ && !reader_.running())
+      reader_.start(system_, trajectory_files_, natom, frames_total_, 2 * nprocs_);
+    std::vector<real_t>& readpos = frame_read_;
     real_t readcell[9] = {}, readweight[1] = {0};
+    ReadAhead::Frame ahead;
     for (int iproc = 1; iproc <= nread; ++iproc) {
       // every skpcnf-th frame of HISTORY, with its weight
-      switch (static_cast<int>(system_.next(natom, readpos.data(), readcell, readweight[0]))) {
+      int status = 501;
+      if (read_ahead_) {
+        if (reader_.next(ahead, readpos)) {
+          status = ahead.status;
+          readpos.swap(ahead.pos);
+          for (int q = 0; q < 9; ++q) readcell[q] = ahead.cell[q];
+          readweight[0] = ahead.weight;
+        }
+      } else {
+        readpos.resize(static_cast<std::size_t>(3) * natom);
+        status = static_cast<int>(system_.next(natom, readpos.data(), readcell, readweight[0]));
+      }
+      switch (status) {
         case 0: break;
         case 501: halt("set_trj");
         case 2: stop("SysWght cannot be opened");
@@ -677,7 +823,7 @@ int Erdst::getconf_parallel(const int maxread) {
         par::send(readcell, 9, iproc - 1, tag_cell);
         par::send(readweight, 1, iproc - 1, tag_weight);
       } else {  // process 0 uses the data as read
-        pos = readpos;
+        pos.swap(readpos);
         for (int q = 0; q < 9; ++q) cell[q] = readcell[q];
         weight[0] = readweight[0];
       }
@@ -1145,7 +1291,12 @@ void Erdst::instslt_init() {
 
   // the file for the coordinates of a flexible solute
   if (p_.slttype == SLT_REFS_FLEX && myrank_ == 0) {
-    switch (static_cast<int>(solute_.open())) {
+    int opened = 0;
+    {
+      std::lock_guard<std::mutex> lock(trajectory_files_);
+      opened = static_cast<int>(solute_.open());
+    }
+    switch (opened) {
       case 0: break;
       case 2: stop("SltWght cannot be opened");
       default: stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
@@ -1166,7 +1317,12 @@ void Erdst::getsolute(const int insml) {
     std::vector<real_t> psite(static_cast<std::size_t>(3) * stmax);
     real_t weight[1] = {0};
     for (int iproc = 1; iproc <= nactive_; ++iproc) {
-      switch (static_cast<int>(solute_.next(stmax, psite.data(), weight[0]))) {
+      int got = 0;
+      {
+        std::lock_guard<std::mutex> lock(trajectory_files_);
+        got = static_cast<int>(solute_.next(stmax, psite.data(), weight[0]));
+      }
+      switch (got) {
         case 0: break;
         case 1: stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
         case 4: stop("Unknown insstructure in getsolute");
@@ -1267,6 +1423,7 @@ void Erdst::run() {
   int stnum = 0;
   const int frames_per_div = t_.maxcnf / p_.skpcnf / p_.engdiv;
   if (frames_per_div <= 0) halt("eng_par");
+  frames_total_ = static_cast<long>(frames_per_div) * p_.engdiv;
 
   for (int idiv = 1; idiv <= p_.engdiv; ++idiv) {
     engclear();
@@ -1284,6 +1441,7 @@ void Erdst::run() {
   }
 
   if (myrank_ == 0) {
+    reader_.finish();
     progress_.close();
     solute_.close();
     system_.close();
@@ -1353,6 +1511,10 @@ void Erdst::report_times() {
     if (nprocs_ > 1) std::printf("%12.3f", most[i]);
     std::printf("%7.1f %%\n", total > 0 ? 100.0 * mean[i] / total : 0.0);
   }
+  if (reader_.running())
+    std::printf("   The configurations were read ahead by a second thread, which took %.3f s for it;\n"
+                "   \"reading the configurations\" is the time the first one waited for them.\n",
+                reader_.seconds());
 }
 
 }  // namespace

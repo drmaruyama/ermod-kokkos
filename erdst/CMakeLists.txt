@@ -123,6 +123,9 @@ add_executable(erdst
   driver/erdst.cpp
   host/vmd_frames.cpp
   host/vmdfio.c)
+# the second thread that reads the configurations ahead
+find_package(Threads REQUIRED)
+target_link_libraries(erdst PRIVATE Threads::Threads)
 # config.h for vmdfio.c, and the headers of the plugins
 target_include_directories(erdst PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}" "${ERMOD_VMDPLUGIN_DIR}")

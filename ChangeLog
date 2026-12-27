@@ -68,6 +68,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     weights, and with them the distributions, follow it in their last
     digits. With ERMOD_LIBM_ERF the function of the C library is used
     and the values are those of before.
+    * On a GPU the configurations of the trajectory are read ahead by
+    a second thread of the first process while the calculation goes
+    on (environment variable ERMOD_READ_AHEAD, 1 or 0, to ask for it
+    or against it; off by default on a CPU). Same results.
     * Real space, per configuration of the trajectory: the coordinates
     of all sites are brought into the cell a few hundred sites at a
     time (also compiled for AVX2 and AVX-512, see the next point), and
