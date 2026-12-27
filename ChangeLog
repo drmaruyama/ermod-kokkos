@@ -68,6 +68,12 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     weights, and with them the distributions, follow it in their last
     digits. With ERMOD_LIBM_ERF the function of the C library is used
     and the values are those of before.
+    * Host side: the spline weights of many sites and the self-energy
+    of the solute are compiled for AVX2 and AVX-512 as well as for the
+    instructions every x86-64 processor has, in the same build, and the
+    program uses what the processor it runs on has (shown in its first
+    line: "host loops: AVX-512"). Same results. Environment variable
+    ERMOD_HOST_ISA (generic, avx2, avx512) asks for less.
     * Reciprocal space, per configuration of the trajectory: Green's
     function of smooth PME (made anew whenever the cell differs, so for
     every configuration at constant pressure) is worked out a row of

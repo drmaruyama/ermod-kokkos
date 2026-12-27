@@ -16,6 +16,8 @@
 
 #include "ermod_kokkos.hpp"
 
+#include "host_isa.hpp"
+
 #include <cstdlib>
 #include <type_traits>
 #include <cstdint>
@@ -66,7 +68,8 @@ void ermod_kokkos_initialize(int device_id, int verbose) {
               << KOKKOS_VERSION_MINOR << "." << KOKKOS_VERSION_PATCH
               << ", execution space: " << ermod::ExecSpace::name()
               << ", device: " << Kokkos::device_id() << ", real: "
-              << 8 * sizeof(ermod::real_t) << " bit" << std::endl;
+              << 8 * sizeof(ermod::real_t) << " bit, host loops: "
+              << ermod::host_isa_name(ermod::host_isa()) << std::endl;
   }
 }
 

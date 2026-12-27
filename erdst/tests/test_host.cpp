@@ -38,6 +38,7 @@
 #include <cstdint>
 
 #include "erf_float.hpp"
+#include "host_isa.hpp"
 #include "erf_single.hpp"
 #include "accumulate.hpp"
 #include "bestfit.hpp"
@@ -507,8 +508,13 @@ int main() {
       state ^= state << 17;
       return double(state >> 11) / 9007199254740992.0;
     };
+    // ... and with every set of instructions the processor has
+    // (host_isa.hpp)
     int differ = 0, cases = 0;
+    const int widest = static_cast<int>(ermod::host_isa_available());
+    for (int isa = 0; isa <= widest; ++isa)
     for (int order = 2; order <= 10; ++order) {
+      ermod::host_isa_set(isa);
       const ermod::BSpline sp(order);
       for (const int n : {1, 3, 255, 256, 257, 700}) {
         std::vector<R> x(3 * std::size_t(n)), w(std::size_t(order) * 3 * n), w1(order * 3);
@@ -528,8 +534,10 @@ int main() {
         if (!same) ++differ;
       }
     }
+    ermod::host_isa_set(-1);
     char what[160];
-    std::snprintf(what, sizeof(what), "site_splines: the bits of site_spline in %d cases (differ in %d)", cases, differ);
+    std::snprintf(what, sizeof(what), "site_splines: the bits of site_spline in %d cases, up to %s (differ in %d)", cases,
+                  ermod::host_isa_name(ermod::host_isa_available()), differ);
     expect(differ == 0, what);
   }
   {
@@ -870,8 +878,12 @@ int main() {
       long same = 0, same_libm = 0, total = 0;
       double worst = 0;
       const double cells[2][9] = {{26, 0, 0, 0, 29, 0, 0, 0, 31}, {26, 0, 0, 3, 29, 0, -4, 5, 31}};
+      // with every set of instructions the processor has (host_isa.hpp)
+      const int widest = static_cast<int>(ermod::host_isa_available());
+      for (int isa = 0; isa <= widest; ++isa)
       for (int shape = 0; shape < 2; ++shape)
         for (int trial = 0; trial < 40; ++trial) {
+          ermod::host_isa_set(isa);
           const int ns = (trial == 0) ? 1 : (trial == 1) ? 2 : 3 + trial * 7;  // up to 276 sites
           const double kappa = 0.2 + 0.2 * (trial % 3);
           R cell[9];
@@ -897,11 +909,12 @@ int main() {
           if (std::memcmp(&libm, &libm_by_pairs, sizeof(R)) == 0) ++same_libm;
           worst = std::max(worst, std::fabs(double(own) - double(libm)) / std::max(1.0, std::fabs(double(libm))));
         }
-      char what[200];
+      ermod::host_isa_set(-1);
+      char what[220];
       std::snprintf(what, sizeof(what),
-                    "intramolecular Ewald correction, row by row: the bits of pair by pair in %ld of %ld, with the C "
-                    "library in %ld; the two error functions within %.1e",
-                    same, total, same_libm, worst);
+                    "intramolecular Ewald correction, row by row up to %s: the bits of pair by pair in %ld of %ld, with "
+                    "the C library in %ld; the two error functions within %.1e",
+                    ermod::host_isa_name(ermod::host_isa_available()), same, total, same_libm, worst);
       expect(same == total && same_libm == total && worst < (dbl ? 1e-13 : 2e-6), what);
     }
 

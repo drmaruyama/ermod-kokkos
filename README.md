@@ -324,6 +324,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
 | `ERMOD_LIBM_ERF` | set: the error function of the C library, in real space on a CPU and in the self-energy of the solute on every device; slower (see below) |
 | `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster for a large solute, for more memory on the device; same results (see below) |
+| `ERMOD_HOST_ISA` | `generic`, `avx2` or `avx512`: the instructions the loops of the host side use, if the processor has them. By default the widest it has, named in the first line the program prints (`host loops: ...`). Same results with all three; for comparisons |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
 ### The error function on a CPU

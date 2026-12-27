@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "host_isa.hpp"
 #include "real.hpp"
 
 namespace ermod {
@@ -89,19 +90,21 @@ class BSpline {
   // the same order, hence the same values, with the loops laid out
   // flat so that the numbers stay in registers and several offsets can
   // be worked out side by side (site_splines in pme.cpp).
+  // Always put into its caller: site_splines compiles its loop for
+  // several sets of instructions (host_isa.hpp), and this is the loop.
   template <int Order>
-  static void values_fixed(const real_t u, real_t* values) {
+  static ERMOD_ALWAYS_INLINE void values_fixed(const real_t u, real_t* values) {
     real_t data[Order];
     for (int k = 0; k < Order; ++k) data[k] = 0;
     data[1] = u;
     data[0] = real_t(1) - u;
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__CUDACC__)
 #pragma GCC unroll 32
 #endif
     for (int k = 3; k <= Order; ++k) {
       const real_t div = real_t(1) / static_cast<real_t>(k - 1);
       data[k - 1] = div * u * data[k - 2];
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__CUDACC__)
 #pragma GCC unroll 32
 #endif
       for (int l = 1; l <= k - 2; ++l)

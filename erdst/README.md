@@ -125,6 +125,32 @@ Rules these forms follow, learned the hard way:
   AVX2) always has a plain form next to it, used elsewhere and
   compared with it in the tests.
 
+## Host loops for several sets of instructions
+
+The host side (`host/`) is compiled without the options Kokkos brings
+along, so that it gives the same numbers whatever machine it is built
+on; a build for a GPU, or one with a Kokkos built for no processor in
+particular, would run its host loops in the instructions every x86-64
+processor has. Loops that take a share of the time are therefore
+compiled three times in the same source file, for those instructions
+and again for AVX2 and AVX-512, and the program picks at its start
+what the processor it runs on has (`host/host_isa.hpp`, which also
+says how such a routine is written). The three give the same values to
+the last bit, and the tests compare them for every set the processor
+of the test has.
+
+| Routine | Gain with AVX-512 where it was tried |
+|---|---|
+| spline weights of many sites (`site_splines`, `host/pme.cpp`) | 1.9 times for order 4 with GCC 13; order 6 is not turned into vector instructions by GCC, with or without |
+| self-energy of the solute (`host/realspace.cpp`) | 2.9 times in a rectangular cell, 1.5 times in a triclinic one |
+
+Green's function (`pme_greens_function`) is not among them: the
+exponential, a call of the C library for every point, is most of its
+time; AVX2 gained nothing and AVX-512 lost a third.
+
+The environment variable `ERMOD_HOST_ISA` (`generic`, `avx2`,
+`avx512`) asks for less than the processor has, for comparisons.
+
 ## Layout
 
 - `driver/erdst.cpp` : the main program. It follows the Fortran program

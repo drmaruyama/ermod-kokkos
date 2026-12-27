@@ -17,6 +17,8 @@
 
 #include "pme.hpp"
 
+#include "host_isa.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -36,6 +38,18 @@ real_t ipow(real_t x, int n) {
     if (n % 2) y = y * x;
   }
   return y;
+}
+
+// std::floor as a call the compiler is sure to take into a loop
+// compiled for other instructions (host_isa.hpp)
+ERMOD_ALWAYS_INLINE real_t floor_of(const real_t v) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(ERMOD_DOUBLE_PRECISION)
+  return __builtin_floorf(v);
+#elif defined(__GNUC__) || defined(__clang__)
+  return __builtin_floor(v);
+#else
+  return std::floor(v);
+#endif
 }
 
 // wave-vector index folded into -n/2 .. n/2
@@ -108,11 +122,76 @@ inline void site_splines_block(const int order, const real_t invcl[9], const int
   }
 }
 
+// The same for an order the compiler knows, as a body that the
+// functions below are compiled around (host_isa.hpp).
+template <int Order>
+ERMOD_ALWAYS_INLINE void site_splines_body(const real_t invcl[9], const int ms[3], const std::size_t n,
+                                           const real_t* x, real_t* weights, int* grid) {
+  const real_t a0 = invcl[0], a1 = invcl[3], a2 = invcl[6];
+  const real_t b0 = invcl[1], b1 = invcl[4], b2 = invcl[7];
+  const real_t c0 = invcl[2], c1 = invcl[5], c2 = invcl[8];
+  const real_t m0 = static_cast<real_t>(ms[0]), m1 = static_cast<real_t>(ms[1]), m2 = static_cast<real_t>(ms[2]);
+  constexpr std::size_t block = 256;
+  real_t u[3 * block];
+  for (std::size_t first = 0; first < n; first += block) {
+    const std::size_t count = (n - first < block) ? n - first : block;
+    const real_t* const xs = x + 3 * first;
+    int* const gs = grid + 3 * first;
+    real_t* const ws = weights + 3 * first * static_cast<std::size_t>(Order);
+    // fractional coordinates along the cell vectors
+    for (std::size_t i = 0; i < count; ++i) {
+      const real_t x0 = xs[3 * i], x1 = xs[3 * i + 1], x2 = xs[3 * i + 2];
+      u[3 * i] = (a0 * x0 + a1 * x1) + a2 * x2;
+      u[3 * i + 1] = (b0 * x0 + b1 * x1) + b2 * x2;
+      u[3 * i + 2] = (c0 * x0 + c1 * x1) + c2 * x2;
+    }
+    // folded into [0, 1)
+    for (std::size_t q = 0; q < 3 * count; ++q) u[q] = u[q] - floor_of(u[q]);
+    // in grid steps
+    for (std::size_t i = 0; i < count; ++i) {
+      u[3 * i] = u[3 * i] * m0;
+      u[3 * i + 1] = u[3 * i + 1] * m1;
+      u[3 * i + 2] = u[3 * i + 2] * m2;
+    }
+    // the grid point below, and the offset from it
+    for (std::size_t q = 0; q < 3 * count; ++q) {
+      const int rci = static_cast<int>(u[q]);
+      gs[q] = rci;
+      u[q] = u[q] - static_cast<real_t>(rci);
+    }
+    for (std::size_t q = 0; q < 3 * count; ++q) BSpline::values_fixed<Order>(u[q], ws + q * static_cast<std::size_t>(Order));
+  }
+}
+
+template <int Order>
+void site_splines_plain(const real_t invcl[9], const int ms[3], const std::size_t n, const real_t* x,
+                        real_t* weights, int* grid) {
+  site_splines_body<Order>(invcl, ms, n, x, weights, grid);
+}
+#if ERMOD_HOST_ISA
+template <int Order>
+ERMOD_TARGET_AVX2 void site_splines_avx2(const real_t invcl[9], const int ms[3], const std::size_t n, const real_t* x,
+                                         real_t* weights, int* grid) {
+  site_splines_body<Order>(invcl, ms, n, x, weights, grid);
+}
+template <int Order>
+ERMOD_TARGET_AVX512 void site_splines_avx512(const real_t invcl[9], const int ms[3], const std::size_t n,
+                                             const real_t* x, real_t* weights, int* grid) {
+  site_splines_body<Order>(invcl, ms, n, x, weights, grid);
+}
+#endif
+
 template <int Order>
 void site_splines_fixed(const real_t invcl[9], const int ms[3], const std::size_t n, const real_t* x,
                         real_t* weights, int* grid) {
-  site_splines_block(Order, invcl, ms, n, x, weights, grid,
-                     [](const real_t u, real_t* w) { BSpline::values_fixed<Order>(u, w); });
+#if ERMOD_HOST_ISA
+  switch (host_isa()) {
+    case HostIsa::avx512: site_splines_avx512<Order>(invcl, ms, n, x, weights, grid); return;
+    case HostIsa::avx2: site_splines_avx2<Order>(invcl, ms, n, x, weights, grid); return;
+    default: break;
+  }
+#endif
+  site_splines_plain<Order>(invcl, ms, n, x, weights, grid);
 }
 
 }  // namespace
@@ -194,6 +273,9 @@ void pme_greens_function_by_points(const int order, const int ms[3], const real_
 // At constant pressure the function is made anew for every
 // configuration: for a grid of 42^3 this form takes 0.12 ms where the
 // other took 0.28 ms.
+// (Not compiled again for AVX2 and AVX-512 as site_splines is: the
+// exponential, a call of the C library for every point, is most of
+// the time; AVX2 gained nothing and AVX-512 lost a third.)
 void pme_greens_function(const int order, const int ms[3], const real_t invcl[9],
                          const real_t volume, const real_t screen, const real_t* splfc1,
                          const real_t* splfc2, const real_t* splfc3, real_t* engfac) {

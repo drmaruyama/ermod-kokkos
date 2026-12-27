@@ -68,6 +68,7 @@ add_library(ermod_host STATIC
   host/bestfit.cpp
   host/ene_param.cpp
   host/energy_mesh.cpp
+  host/host_isa.cpp
   host/insertion.cpp
   host/messages.cpp
   host/namelist.cpp
