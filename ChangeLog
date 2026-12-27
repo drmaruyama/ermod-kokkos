@@ -74,6 +74,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     within reach are listed too, and each listed site gets a thread;
     faster again (3.5 times), for 12 bytes of device memory per listed
     site. The values are the same.
+    * Correlation matrix: one thread works on a column and 16 rows
+    of the matrix, from a table of the molecules in every occupied bin
+    of every solute configuration that is made on the device; the host
+    no longer makes and sends lists by column. Half the time, with the
+    same values.
     * Reciprocal space: with 16 solute configurations (insertions) or
     more in a frame, their potential grids are woven into one array, 16
     at a time, and one thread works out the energies of a solvent

@@ -49,7 +49,7 @@ many threads.
 | Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site |
 | Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, the charges spread by one thread per row of a grid |
 | Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | `gather_energy_woven`: the grids of 16 configurations woven into one array, one thread per molecule and 16 configurations (fewer than 16: the kernel, one thread per molecule and configuration) |
-| Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by pairs of bins |
+| Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by blocks of rows: one thread per column and 16 rows, from a table of the molecules in every occupied bin of every configuration |
 | Bins of the energies (`kokkos/engproc.cpp`) | found on the host | found by a kernel |
 
 `ermod::many_thread_paths()` makes the choice (false for Kokkos Serial
@@ -86,7 +86,16 @@ Rules these forms follow, learned the hard way:
   became 3.5 times faster when one thread took a molecule and 16
   solute configurations, with the 16 grids woven into one array, in
   place of one thread per molecule and configuration
-  (`gather_energy_woven`).
+  (`gather_energy_woven`), and the additions of the correlation matrix
+  1.6 times faster with one thread per column and 16 rows in place of
+  one per element (`ecorr_by_blocks`).
+- What the host does between the kernels counts as much as the
+  kernels. Once these were fast, the spline weights worked out on the
+  host were half of the time of the potential grids of the solute, and
+  the lists the host made and sent for the correlation matrix a third
+  of its time. The first were made faster on the host
+  (`site_splines`); the second are no longer needed, the kernel reads
+  what they held from a table made on the device.
 - On a GPU the remainder (`%`) stays in the kernels that bring a grid
   index into the cell. Both forms without division that were tried,
   one with a branch and one without, were slower there, by a third
@@ -202,8 +211,11 @@ With the environment variable `ERMOD_GRID_TIMING` set, the making of
 the potential grids of the solute on a device reads the clock after
 each of its steps (spline weights, spreading, the two transforms and
 the rest), waiting for the device first, and prints the sums to
-standard error at the end of the run. It is how the two largest steps
-were found; the results are the same with and without it.
+standard error at the end of the run. `ERMOD_CORR_TIMING` does the
+same for the update of the correlation matrix (lists on the host,
+lists to the device, table, additions) and prints the sizes that
+decide its work. It is how the largest steps were found; the results
+are the same with and without them.
 
 After a change that is meant to alter results, the references are
 renewed by copying `aveuv.tt`, `weight_*`, `uvrange.tt` and `flcuv.tt`
