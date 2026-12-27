@@ -732,6 +732,18 @@ GridTimes& grid_times() {
   static GridTimes t;
   return t;
 }
+// The same for what is made once per configuration of the trajectory
+// (kokkos/reciprocal.cpp): Green's function and the spline weights of
+// the solvent sites, on the host, and their way to the device.
+struct SolventTimes {
+  enum Step { greens, greens_to_device, splines, splines_to_device, nstep };
+  double seconds[nstep] = {0, 0, 0, 0};
+  long calls = 0;
+};
+SolventTimes& solvent_times() {
+  static SolventTimes t;
+  return t;
+}
 bool grid_timing() {
   static const bool on = [] {
     const char* env = std::getenv("ERMOD_GRID_TIMING");
@@ -762,6 +774,23 @@ void grid_times_print() {
     std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
   }
   t = GridTimes();
+
+  SolventTimes& v = solvent_times();
+  if (grid_timing() && v.calls > 0) {
+    static const char* const names[SolventTimes::nstep] = {
+        "Green's function (host)",
+        "Green's function to the device",
+        "spline weights of the solvent (host)",
+        "spline weights to the device"};
+    double total = 0;
+    for (int i = 0; i < SolventTimes::nstep; ++i) total += v.seconds[i];
+    std::fprintf(stderr, "\nSolvent grid (ERMOD_GRID_TIMING): %ld configurations, seconds\n", v.calls);
+    for (int i = 0; i < SolventTimes::nstep; ++i)
+      std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", names[i], v.seconds[i],
+                   total > 0 ? 100.0 * v.seconds[i] / total : 0.0);
+    std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
+  }
+  v = SolventTimes();
 }
 
 }  // namespace
@@ -801,11 +830,21 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst,
 // the slots cleared in one go are not.
 // For ERMOD_GRID_TIMING: whether it is set, and seconds spent outside
 // ermod_recpcal_solute_grids, in clearing the grids (step 0) and in the
-// spline weights of the solute worked out on the host (step 1).
+// spline weights of the solute worked out on the host (step 1); and
+// per configuration of the trajectory, in Green's function on the host
+// (10) and on its way to the device (11), in the spline weights of the
+// solvent on the host (12) and on their way to the device (13).
 int ermod_recpcal_grid_timing() { return grid_timing() ? 1 : 0; }
 void ermod_recpcal_grid_time(int step, double seconds) {
   if (step == 0) grid_times().seconds[GridTimes::clear] += seconds;
   if (step == 1) grid_times().seconds[GridTimes::splines] += seconds;
+  if (step == 10) solvent_times().seconds[SolventTimes::greens] += seconds;
+  if (step == 11) solvent_times().seconds[SolventTimes::greens_to_device] += seconds;
+  if (step == 12) solvent_times().seconds[SolventTimes::splines] += seconds;
+  if (step == 13) {
+    solvent_times().seconds[SolventTimes::splines_to_device] += seconds;
+    ++solvent_times().calls;
+  }
 }
 
 int ermod_recpcal_solute_grid_clears() {

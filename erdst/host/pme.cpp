@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace ermod {
 
@@ -181,6 +182,55 @@ void pme_greens_function(const int order, const int ms[3], const real_t invcl[9]
         }
         engfac[rc1 + cc * (rc2 + ms[1] * rc3)] = factor;
       }
+  engfac[0] = 0;
+}
+
+// The same values, a row of the first index at a time: the squared
+// length of the wave vector of every point of the row, the exponential
+// of all of them, and the divisions. Every operation is that of
+// pme_greens_function for the same point, so that the values are the
+// same to the last bit; the loops other than that of the exponential
+// are ones the compiler turns into vector instructions.
+void pme_greens_function_rows(const int order, const int ms[3], const real_t invcl[9],
+                              const real_t volume, const real_t screen, const real_t* splfc1,
+                              const real_t* splfc2, const real_t* splfc3, real_t* engfac) {
+  const int cc = ms[0] / 2 + 1;
+  std::vector<real_t> in1(cc), rtp2(cc), e(cc);
+  for (int rc1 = 0; rc1 < cc; ++rc1) in1[rc1] = folded(rc1, ms[0]);
+  const bool odd = (order % 2 == 1);
+  const real_t pp = PI * PI, ss = screen * screen;
+  for (int rc3 = 0; rc3 < ms[2]; ++rc3)
+    for (int rc2 = 0; rc2 < ms[1]; ++rc2) {
+      real_t* const out = engfac + static_cast<std::size_t>(cc) * (rc2 + static_cast<std::size_t>(ms[1]) * rc3);
+      // an odd-order spline has no component at the Nyquist
+      // frequency: the factor is zero there
+      if (odd && (2 * rc2 == ms[1] || 2 * rc3 == ms[2])) {
+        for (int rc1 = 0; rc1 < cc; ++rc1) out[rc1] = 0;
+        continue;
+      }
+      const real_t in2 = folded(rc2, ms[1]), in3 = folded(rc3, ms[2]);
+      for (int rc1 = 0; rc1 < cc; ++rc1) {
+        const real_t x0 = (invcl[0] * in1[rc1] + invcl[1] * in2) + invcl[2] * in3;
+        const real_t x1 = (invcl[3] * in1[rc1] + invcl[4] * in2) + invcl[5] * in3;
+        const real_t x2 = (invcl[6] * in1[rc1] + invcl[7] * in2) + invcl[8] * in3;
+        rtp2[rc1] = (x0 * x0 + x1 * x1) + x2 * x2;
+      }
+      // the zero wave vector is set after the loop; a length of 1 in
+      // the meantime keeps the division below defined
+      if (rc2 == 0 && rc3 == 0) rtp2[0] = 1;
+      for (int rc1 = 0; rc1 < cc; ++rc1) {
+        const real_t chr = pp * rtp2[rc1] / ss;
+        e[rc1] = std::exp(-chr);
+      }
+      const real_t f2 = splfc2[rc2], f3 = splfc3[rc3];
+      for (int rc1 = 0; rc1 < cc; ++rc1) {
+        real_t factor = e[rc1] / rtp2[rc1] / PI / volume;
+        const real_t spl = splfc1[rc1] * f2 * f3;
+        factor = factor / spl;
+        out[rc1] = factor;
+      }
+      if (odd && 2 * (cc - 1) == ms[0]) out[cc - 1] = 0;
+    }
   engfac[0] = 0;
 }
 

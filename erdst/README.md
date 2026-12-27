@@ -221,7 +221,10 @@ With the environment variable `ERMOD_GRID_TIMING` set, the making of
 the potential grids of the solute on a device reads the clock after
 each of its steps (spline weights, spreading, the two transforms and
 the rest), waiting for the device first, and prints the sums to
-standard error at the end of the run. `ERMOD_CORR_TIMING` does the
+standard error at the end of the run; and likewise what is made once
+per configuration of the trajectory: Green's function and the spline
+weights of the solvent, each on the host and on its way to the
+device. `ERMOD_CORR_TIMING` does the
 same for the update of the correlation matrix (lists on the host,
 lists to the device, table, additions) and prints the sizes that
 decide its work, `ERMOD_REAL_TIMING` for the real-space part

@@ -64,6 +64,13 @@ void pme_greens_function(int order, const int ms[3], const real_t invcl[9], real
                          real_t screen, const real_t* splfc1, const real_t* splfc2,
                          const real_t* splfc3, real_t* engfac);
 
+// The same, to the last bit, a row of the first index at a time (a
+// trial: environment variable ERMOD_SOLVENT_TRIAL, see
+// kokkos/reciprocal.cpp).
+void pme_greens_function_rows(int order, const int ms[3], const real_t invcl[9], real_t volume,
+                              real_t screen, const real_t* splfc1, const real_t* splfc2,
+                              const real_t* splfc3, real_t* engfac);
+
 // Coefficients of the denominator of the PPPM influence function;
 // gf_b has order elements.
 void pppm_denominator_coefficients(int order, real_t* gf_b);

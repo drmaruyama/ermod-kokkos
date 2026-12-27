@@ -533,6 +533,42 @@ int main() {
     expect(differ == 0, what);
   }
   {
+    // Green's function of smooth PME a row at a time (a trial,
+    // ERMOD_SOLVENT_TRIAL): the bits of pme_greens_function, for even
+    // and odd orders and sizes, a rectangular and a triclinic cell, and
+    // a grid fine enough for values that underflow.
+    int cases = 0, differ = 0;
+    const int sizes[5][3] = {{12, 10, 16}, {42, 42, 42}, {15, 14, 9}, {64, 50, 48}, {96, 20, 18}};
+    for (const auto& msz : sizes)
+      for (const int order : {3, 4, 5, 6})
+        for (int shape = 0; shape < 2; ++shape) {
+          const int ms[3] = {msz[0], msz[1], msz[2]};
+          const double l[3] = {24.0, 21.5, 27.0};
+          R invcl[9] = {R(1 / l[0]), 0, 0, 0, R(1 / l[1]), 0, 0, 0, R(1 / l[2])};
+          if (shape == 1) {
+            invcl[3] = R(-0.004);
+            invcl[6] = R(0.003);
+            invcl[7] = R(-0.005);
+          }
+          const ermod::BSpline sp(order);
+          const int cc = ms[0] / 2 + 1;
+          const std::size_t n = static_cast<std::size_t>(cc) * ms[1] * ms[2];
+          std::vector<R> f1(ms[0]), f2(ms[1]), f3(ms[2]), a(n, R(-1)), b(n, R(-2));
+          ermod::spline_axis_factor(sp, ms[0], f1.data());
+          ermod::spline_axis_factor(sp, ms[1], f2.data());
+          ermod::spline_axis_factor(sp, ms[2], f3.data());
+          const R vol = R(l[0] * l[1] * l[2]), kappa = R(0.31);
+          ermod::pme_greens_function(order, ms, invcl, vol, kappa, f1.data(), f2.data(), f3.data(), a.data());
+          ermod::pme_greens_function_rows(order, ms, invcl, vol, kappa, f1.data(), f2.data(), f3.data(), b.data());
+          ++cases;
+          if (std::memcmp(a.data(), b.data(), n * sizeof(R)) != 0) ++differ;
+        }
+    char what[160];
+    std::snprintf(what, sizeof(what), "Green's function a row at a time: the bits of the other in %d cases (differ in %d)",
+                  cases, differ);
+    expect(differ == 0, what);
+  }
+  {
     // Green's function of smooth PME against the formula written out
     // independently in double precision:
     //   G(m) = exp(-pi^2 m^2 / kappa^2) / (pi V m^2) / (|b1|^2 |b2|^2 |b3|^2),
