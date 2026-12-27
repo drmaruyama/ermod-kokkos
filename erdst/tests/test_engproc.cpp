@@ -148,19 +148,24 @@ int main(int argc, char** argv) {
         if (method == 1) by_columns = to_host(d_work);
         if (method == 0) Kokkos::deep_copy(d_ecorr, d_work);
       }
-      // and by pairs with the rows in blocks (a trial)
+      // and by pairs with the rows in blocks (trials: 4 with the lists
+      // by column, 5 and 6 without)
       std::vector<double> in_blocks;
-      {
+      bool blocks_agree = true;
+      for (int method = 4; method <= 6; ++method) {
         auto d_work = to_device("ecorr_work", before);
-        ermod_ecorr_set_method(4);
+        ermod_ecorr_set_method(method);
         ermod_ecorr_update(ermax, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
         ermod_ecorr_set_method(0);
-        in_blocks = to_host(d_work);
+        const std::vector<double> got = to_host(d_work);
+        if (method == 4) in_blocks = got;
+        if (std::memcmp(in_blocks.data(), got.data(), got.size() * sizeof(double)) != 0) blocks_agree = false;
       }
       check(round == 0 ? "ecorr_update" : "ecorr_update, again", to_host(d_ecorr), want);
       const std::vector<double> chosen = to_host(d_ecorr);
       const bool same = (std::memcmp(by_columns.data(), by_pairs.data(), by_pairs.size() * sizeof(double)) == 0) &&
                         (std::memcmp(by_columns.data(), in_blocks.data(), by_pairs.size() * sizeof(double)) == 0) &&
+                        blocks_agree &&
                         (std::memcmp(by_columns.data(), by_whole_columns.data(), by_pairs.size() * sizeof(double)) == 0) &&
                         (std::memcmp(by_columns.data(), chosen.data(), chosen.size() * sizeof(double)) == 0);
       std::printf("%-28s by columns, whole columns, pairs and blocks: %s\n",
@@ -211,8 +216,8 @@ int main(int argc, char** argv) {
           }
         }
       }
-      std::vector<double> result[5];
-      for (int method = 4; method >= 0; --method) {
+      std::vector<double> result[7];
+      for (int method = 6; method >= 0; --method) {
         auto d_work = to_device("ecorr_work", start);
         ermod_ecorr_set_method(method);
         ermod_ecorr_update(big, nconf, weight.data(), first.data(), bin.data(), count.data(), d_work.data());
@@ -222,7 +227,7 @@ int main(int argc, char** argv) {
       const char* const label = (shape == 0) ? "ecorr_update, larger" : "ecorr_update, many";
       check(label, result[0], big_want);
       bool same = true;
-      for (int method = 1; method <= 4; ++method)
+      for (int method = 1; method <= 6; ++method)
         same = same && (std::memcmp(result[0].data(), result[method].data(), result[0].size() * sizeof(double)) == 0);
       std::printf("%-28s by columns, whole columns, pairs and blocks: %s\n", label, same ? "same bits  ok" : "DIFFERENT  FAIL");
       if (!same) ++nfail;

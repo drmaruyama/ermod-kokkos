@@ -62,6 +62,11 @@ struct CorrScratch {
   // round, (occupied bin, configuration), as single-precision numbers
   // and with the rows filled up to a multiple of the block
   ermod::DeviceView<float**> rows;
+  // the same in double precision, and what the trial without lists by
+  // column needs: the place of every bin among the occupied ones
+  ermod::DeviceView<double**> rows_double;
+  ermod::DeviceView<int*> place;
+  std::vector<int> place_host, active_host;
 
   template <class V>
   static void grow(V& view, const char* name, const std::size_t n) {
@@ -106,18 +111,20 @@ BinScratch& bin_scratch() {
 
 // How ermod_ecorr_update goes through the matrix: 0 = as suits the
 // execution space, 1 = by columns, 2 = by pairs of bins, 3 = by whole
-// columns (Kokkos Serial only; elsewhere the same as 1), 4 = by pairs
-// with the rows in blocks (a trial, see ermod_ecorr_update). 1 to 4
-// are for the tests.
+// columns (Kokkos Serial only; elsewhere the same as 1), 4 to 6 = by
+// pairs with the rows in blocks (trials, see ermod_ecorr_update). 1 to
+// 6 are for the tests.
 int& corr_method() {
   static int method = 0;
   return method;
 }
 
 // Trial and measurement, for a device with many threads.
-//   ERMOD_CORR_TRIAL   set: where the matrix would be gone through by
+//   ERMOD_CORR_TRIAL   where the matrix would be gone through by
 //                      pairs, it is gone through by pairs with the
-//                      rows in blocks
+//                      rows in blocks: 1 = with the lists by column,
+//                      2 = without them, 3 = as 2 with the table in
+//                      double precision (see ermod_ecorr_update)
 //   ERMOD_CORR_TIMING  set: every step of ermod_ecorr_update waits for
 //                      the device before the clock is read, and the
 //                      sums are printed at the end of the run
@@ -125,9 +132,14 @@ bool env_set(const char* name) {
   const char* env = std::getenv(name);
   return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
 }
-bool corr_trial() {
-  static const bool on = env_set("ERMOD_CORR_TRIAL");
-  return on;
+int corr_trial() {
+  static const int way = [] {
+    const char* env = std::getenv("ERMOD_CORR_TRIAL");
+    if (env == nullptr || env[0] == '\0') return 0;
+    const int v = std::atoi(env);
+    return (v >= 1 && v <= 3) ? v : 0;
+  }();
+  return way;
 }
 bool corr_timing() {
   static const bool on = env_set("ERMOD_CORR_TIMING");
@@ -136,7 +148,7 @@ bool corr_timing() {
 struct CorrTimes {
   enum Step { lists, to_device, table, kernel, nstep };
   double seconds[nstep] = {0, 0, 0, 0};
-  long calls = 0, in_blocks = 0, by_pairs = 0;
+  long calls = 0, in_blocks = 0, by_pairs = 0, without_lists = 0;
   double nconf = 0, nent = 0, nactive = 0, ermax = 0;
 };
 CorrTimes& corr_times() {
@@ -147,17 +159,17 @@ void corr_times_print() {
   CorrTimes& t = corr_times();
   if (corr_timing() && t.calls > 0) {
     static const char* const names[CorrTimes::nstep] = {
-        "lists by column (host)", "lists to the device", "table of the occupied bins", "additions (kernel)"};
+        "lists made on the host", "lists to the device", "table of the occupied bins", "additions (kernel)"};
     double total = 0;
     for (int i = 0; i < CorrTimes::nstep; ++i) total += t.seconds[i];
     const double n = static_cast<double>(t.calls);
     std::fprintf(stderr,
                  "\nCorrelation matrix (ERMOD_CORR_TIMING): %ld calls (%ld by pairs, %ld by pairs with the rows in "
-                 "blocks)\n"
+                 "blocks, %ld of these without lists by column)\n"
                  "   a call on average: %.0f configurations, %.0f bins of %.0f occupied in some configuration, %.1f "
                  "in one\n"
                  "   seconds\n",
-                 t.calls, t.by_pairs, t.in_blocks, t.nconf / n, t.nactive / n, t.ermax / n,
+                 t.calls, t.by_pairs, t.in_blocks, t.without_lists, t.nconf / n, t.nactive / n, t.ermax / n,
                  t.nconf > 0 ? t.nent / t.nconf : 0.0);
     for (int i = 0; i < CorrTimes::nstep; ++i)
       std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", names[i], t.seconds[i],
@@ -290,6 +302,131 @@ WholeColumns& whole_columns() {
   return w;
 }
 
+namespace {
+
+// ermod_ecorr_update by pairs with the rows in blocks, without lists
+// by column (a trial, described there). False if the table would be
+// too large.
+template <class Number>
+bool ecorr_blocks_without_lists(const int ermax, const int nconf, const int nent, const double* weight_p,
+                                const int* first_p, const int* bin_p, const int* count_p, double* ecorr_p,
+                                ermod::DeviceView<Number**>& table) {
+  const bool timing = corr_timing();
+  CorrTimes& times = corr_times();
+  Kokkos::Timer timer;
+  const auto lap = [&](const CorrTimes::Step step) {
+    if (!timing) return;
+    Kokkos::fence("ermod::ecorr_timing");
+    times.seconds[step] += timer.seconds();
+    timer.reset();
+  };
+
+  // ---- host: which bins are occupied in some configuration
+  CorrScratch& scratch = corr_scratch();
+  std::vector<int>& place = scratch.place_host;
+  std::vector<int>& active = scratch.active_host;
+  place.assign(ermax, 0);
+  for (int e = 0; e < nent; ++e) place[bin_p[e]] = 1;
+  active.clear();
+  for (int q = 0; q < ermax; ++q) {
+    if (place[q] != 0) {
+      place[q] = static_cast<int>(active.size());
+      active.push_back(q);
+    } else {
+      place[q] = -1;
+    }
+  }
+  const int nactive = static_cast<int>(active.size());
+  const int nblock = (nactive + corr_block - 1) / corr_block;
+  const int npad = nblock * corr_block;
+  if (static_cast<std::size_t>(npad) * nconf * sizeof(Number) > (std::size_t(1) << 30)) return false;
+  if (timing) {
+    ++times.calls;
+    times.nconf += nconf;
+    times.nent += nent;
+    times.nactive += nactive;
+    times.ermax += ermax;
+  }
+  lap(CorrTimes::lists);
+
+  // ---- to the device
+  CorrScratch::grow(scratch.weight, "ermod::ecorr::weight", nconf);
+  CorrScratch::grow(scratch.first, "ermod::ecorr::first", static_cast<std::size_t>(nconf) + 1);
+  CorrScratch::grow(scratch.bin, "ermod::ecorr::bin", nent);
+  CorrScratch::grow(scratch.count, "ermod::ecorr::count", nent);
+  CorrScratch::grow(scratch.active, "ermod::ecorr::active", nactive);
+  CorrScratch::grow(scratch.place, "ermod::ecorr::place", ermax);
+  to_device(scratch.weight, weight_p, nconf);
+  to_device(scratch.first, first_p, nconf + 1);
+  to_device(scratch.bin, bin_p, nent);
+  to_device(scratch.count, count_p, nent);
+  to_device(scratch.active, active.data(), nactive);
+  to_device(scratch.place, place.data(), ermax);
+  const ermod::DeviceView<const double*> weight = scratch.weight;
+  const ermod::DeviceView<const int*> first = scratch.first, bin = scratch.bin, count = scratch.count,
+                                      act = scratch.active, plc = scratch.place;
+  lap(CorrTimes::to_device);
+
+  // ---- rows(a, c) = molecules in the a-th occupied bin in
+  // configuration c; one thread per list entry, which finds its
+  // configuration in the list of the first entries
+  if (table.extent(0) < static_cast<std::size_t>(npad) || table.extent(1) < static_cast<std::size_t>(nconf)) {
+    table = ermod::DeviceView<Number**>();
+    table = ermod::DeviceView<Number**>(
+        Kokkos::view_alloc(std::string("ermod::ecorr::rows"), Kokkos::WithoutInitializing), npad + npad / 4 + corr_block,
+        nconf);
+  }
+  const ermod::DeviceView<Number**> rows = table;
+  Kokkos::deep_copy(rows, Number(0));
+  Kokkos::parallel_for(
+      "ermod::ecorr_update::rows", Kokkos::RangePolicy<ermod::ExecSpace>(0, nent),
+      KOKKOS_LAMBDA(const int r) {
+        int lo = 0, hi = nconf;  // first(lo) <= r < first(hi)
+        while (hi - lo > 1) {
+          const int mid = lo + (hi - lo) / 2;
+          if (first(mid) <= r)
+            lo = mid;
+          else
+            hi = mid;
+        }
+        rows(plc(bin(r)), lo) = static_cast<Number>(static_cast<float>(count(r)));
+      });
+  lap(CorrTimes::table);
+
+  // ---- one thread per column and block of rows
+  const ResidentView<double**> ecorr(ecorr_p, ermax, ermax);
+  const std::int64_t nthread = static_cast<std::int64_t>(nactive) * nblock;
+  Kokkos::parallel_for(
+      "ermod::ecorr_update::blocks", Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, nthread),
+      KOKKOS_LAMBDA(const std::int64_t idx) {
+        const int a = static_cast<int>(idx / nblock);  // column
+        const int row0 = static_cast<int>(idx - static_cast<std::int64_t>(a) * nblock) * corr_block;
+        const int iduv = act(a);
+        double sum[corr_block];
+        for (int b = 0; b < corr_block; ++b) sum[b] = (row0 + b < nactive) ? ecorr(act(row0 + b), iduv) : 0.0;
+        for (int c = 0; c < nconf; ++c) {
+          const Number k = rows(a, c);
+          if (k == Number(0)) continue;
+          const double wk = weight(c) * static_cast<double>(k);
+          for (int b = 0; b < corr_block; ++b) {
+            const Number q = rows(row0 + b, c);
+            if (q != Number(0)) sum[b] = sum[b] + wk * static_cast<double>(q);
+          }
+        }
+        for (int b = 0; b < corr_block; ++b)
+          if (row0 + b < nactive) ecorr(act(row0 + b), iduv) = sum[b];
+      });
+  Kokkos::fence("ermod::ecorr_update");
+  lap(CorrTimes::kernel);
+  if (timing) {
+    ++times.in_blocks;
+    ++times.without_lists;
+  }
+  return true;
+}
+
+}  // namespace
+
 namespace ermod {
 void engproc_release() {
   whole_columns() = WholeColumns();
@@ -378,6 +515,15 @@ void ermod_ecorr_divide(int ermax, double divisor, double* ecorr_p) {
 //     the weight of the configuration is worked out once for the 16
 //     rows.
 //
+//   the same without lists by column (a trial): the thread of a
+//     column goes through all the configurations and takes from the
+//     table whether, and with how many molecules, a configuration
+//     occupies its bin. The host then has no lists by column to make
+//     and to send, only to find which bins are occupied at all. The
+//     table is filled with one thread per list entry. Methods 5 (table
+//     in single precision) and 6 (in double precision, so that no
+//     number is converted in the additions).
+//
 // The list of configurations per column is made here.
 void ermod_ecorr_set_method(int method) { corr_method() = method; }
 
@@ -386,6 +532,20 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
   if (ermax <= 0 || nconf <= 0) return;
   const int nent = first_p[nconf];
   if (nent <= 0) return;
+
+  // ---- trial: by pairs with the rows in blocks, without lists by
+  // column
+  {
+    int direct = 0;
+    if (corr_method() == 5 || corr_method() == 6) direct = corr_method() - 4;
+    if (corr_method() == 0 && ermod::many_thread_paths() && corr_trial() >= 2) direct = corr_trial() - 1;
+    if (direct == 1 && ecorr_blocks_without_lists<float>(ermax, nconf, nent, weight_p, first_p, bin_p, count_p, ecorr_p,
+                                                         corr_scratch().rows))
+      return;
+    if (direct == 2 && ecorr_blocks_without_lists<double>(ermax, nconf, nent, weight_p, first_p, bin_p, count_p,
+                                                          ecorr_p, corr_scratch().rows_double))
+      return;
+  }
 
   // for ERMOD_CORR_TIMING: the time since the last lap goes to a step
   const bool timing = corr_timing();
@@ -413,7 +573,7 @@ void ermod_ecorr_update(int ermax, int nconf, const double* weight_p, const int*
   // ---- which way
   bool by_pairs = (corr_method() == 2 || corr_method() == 4);
   if (corr_method() == 0) by_pairs = ermod::many_thread_paths();
-  const bool in_blocks = (corr_method() == 4) || (corr_method() == 0 && by_pairs && corr_trial());
+  const bool in_blocks = (corr_method() == 4) || (corr_method() == 0 && by_pairs && corr_trial() == 1);
   // the bins occupied in some configuration: only these rows and
   // columns of the matrix change
   std::vector<int> active;
