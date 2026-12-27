@@ -148,6 +148,14 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * Permutation file: both numbers of a line are validated before they
     are used. (As in ERmod.)
     * RefInfo: lines shorter than six characters are accepted.
+    * A cell vector tilted by more than half of another axis (warning
+    "cel2") was brought back with the cell lengths of the previous
+    configuration, on the first configuration not at all, and in an
+    order that could leave the third vector tilted. It is now brought
+    back from the cell of the configuration itself. The energies were
+    right before, as they do not rely on the tilts being reduced; for
+    such cells their last digits depended on the configuration read
+    before, and so on the number of processes, and no longer do.
 * Misc:
     * Results can differ from those of the Fortran version in the last
     digits, depending on the device, on the instructions and the

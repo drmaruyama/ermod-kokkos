@@ -46,11 +46,11 @@ struct NormalizeReport {
                                 // sitepos_normal are then incomplete
 };
 
-// Periodic system: brings the cell to upper triangular form and writes
-// the coordinates of the natom sites, wrapped into the cell, to
-// sitepos_normal (3, natom). nc is updated, and must be the object the
-// previous call worked on: the correction of an over-tilted cell reads
-// the inverse lengths left there (see the notes in realspace.cpp).
+// Periodic system: brings the cell to upper triangular form, with no
+// cell vector tilted by more than half of another axis, and writes the
+// coordinates of the natom sites, wrapped into the cell, to
+// sitepos_normal (3, natom). nc is set; what it held before does not
+// matter.
 NormalizeReport normalize_periodic(const real_t cell[9], int natom, const real_t* sitepos,
                                    real_t elecut, real_t upljcut, NormalCell& nc,
                                    real_t* sitepos_normal);

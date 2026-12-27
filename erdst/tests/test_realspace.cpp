@@ -61,8 +61,8 @@ namespace {
 
 enum Kernel { SOLN, REFS, BARE, BARE_REFS };
 const char* const kernel_name[] = {"soln", "refs", "bare", "bare_refs"};
-enum Geometry { NONPERIODIC, RECTANGULAR, TRICLINIC, ROTATED };
-const char* const geometry_name[] = {"non-periodic", "rectangular", "triclinic", "rotated"};
+enum Geometry { NONPERIODIC, RECTANGULAR, TRICLINIC, ROTATED, OVERTILTED };
+const char* const geometry_name[] = {"non-periodic", "rectangular", "triclinic", "rotated", "tilted > half"};
 
 template <class T>
 ermod::DeviceView<T*> to_device(const char* name, const std::vector<T>& v) {
@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
     const double up = 12.0, lw = 10.0, elecut = 12.0, kappa = 0.27;
     const double c8 = std::cos(0.8), s8 = std::sin(0.8), c3 = std::cos(0.3), s3 = std::sin(0.3);
 
-    for (int geom = NONPERIODIC; geom <= ROTATED; ++geom) {
+    for (int geom = NONPERIODIC; geom <= OVERTILTED; ++geom) {
       // ---- cell (columns are the cell vectors) and coordinates. In a
       // periodic system the sites are scattered over several cells, so
       // that the result depends on their being brought back correctly.
@@ -225,6 +225,19 @@ int main(int argc, char** argv) {
         // cubic, rotated about z by 0.8 and then about x by 0.3
         const double rot[9] = {c8, c3 * s8, s3 * s8, -s8, c3 * c8, s3 * c8, 0, -s3, c3};
         for (int q = 0; q < 9; ++q) cell[q] = 28.0 * rot[q];
+      }
+      // The triclinic cell with whole multiples of its vectors added,
+      // (b + a, c + 2 (b + a) - a): the same lattice, every vector
+      // tilted by more than half of another axis. The program has to
+      // bring all three back; the distances it is compared with are
+      // found in the cell as it was before.
+      double lattice[9];
+      if (geom == OVERTILTED) { cell[3] = 3.0; cell[6] = -4.0; cell[7] = 5.0; }
+      for (int q = 0; q < 9; ++q) lattice[q] = cell[q];
+      if (geom == OVERTILTED) {
+        cell[3] = 29.0;
+        cell[6] = 28.0;
+        cell[7] = 63.0;
       }
       const bool periodic = (geom != NONPERIODIC);
       s.pos.assign(3 * s.numatm_ext, R(0));
@@ -249,7 +262,7 @@ int main(int argc, char** argv) {
       auto distance = [&](const int ati_pos, const int atj) {
         double d[3];
         for (int k = 0; k < 3; ++k) d[k] = double(s.pos[k + 3 * (ati_pos - 1)]) - double(s.pos[k + 3 * (atj - 1)]);
-        if (periodic) return nearest_image_distance(cell, d);
+        if (periodic) return nearest_image_distance(lattice, d);
         return std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
       };
 
@@ -257,7 +270,8 @@ int main(int argc, char** argv) {
         int n_rotated = -1, n_wrapped = -1;
         const int status = ermod_real_prepare(periodic ? 1 : 0, s.numatm_ext, s.pos.data(), cell_r.data(), R(elecut),
                                               R(lw), R(up), R(kappa), sw, &n_rotated, &n_wrapped);
-        const bool prepared = (status == 0) && (n_rotated == (geom == ROTATED ? 1 : 0)) && (n_wrapped == 0);
+        const bool prepared = (status == 0) && (n_rotated == (geom == ROTATED ? 1 : 0)) &&
+                              (n_wrapped == (geom == OVERTILTED ? 3 : 0));
         if (!prepared) {
           ++nfail;
           std::printf("prepare   %-12s ljswitch=%d  status=%d rotated=%d wrapped=%d  FAIL\n", geometry_name[geom], sw,
@@ -355,7 +369,7 @@ int main(int argc, char** argv) {
                 double d[3];
                 for (int k = 0; k < 3; ++k)
                   d[k] = double(s.pos[k + 3 * (pos0 - 1 + is)]) - double(s.pos[k + 3 * (pos0 - 1 + js)]);
-                const double r = nearest_image_distance(cell, d);
+                const double r = nearest_image_distance(lattice, d);
                 want -= qi * double(s.charge[first - 1 + js]) * std::erf(kappa * r) / r;
               }
             }

@@ -474,7 +474,7 @@ Kept as in ERmod (`host/insertion.cpp`):
   of the first insertion, whichever of the insertions of a
   configuration is being made.
 
-Kept as in ERmod (`host/realspace.cpp`), all three on paths that a
+Kept as in ERmod (`host/realspace.cpp`), both on paths that a
 simulation cell written by current MD programs does not take:
 
 - A cell that is not upper triangular is rotated by a Gram-Schmidt
@@ -482,9 +482,6 @@ simulation cell written by current MD programs does not take:
   result is right only when the three orthogonalized cell vectors have
   the same length (a rotated cubic cell).
 - The sign of every cell vector is decided from element (1, 1).
-- A cell vector tilted by more than half of another axis is wrapped
-  back with the inverse lengths of the previous configuration; on the
-  first configuration nothing is wrapped.
 
 ## For developers
 

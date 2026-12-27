@@ -701,19 +701,32 @@ int main() {
     const double c8 = std::cos(0.8), s8 = std::sin(0.8), c3 = std::cos(0.3), s3 = std::sin(0.3);
     // rotation: about z by 0.8, then about x by 0.3
     const double rot[9] = {c8, c3 * s8, s3 * s8, -s8, c3 * c8, s3 * c8, 0, -s3, c3};
+    // The last two are tilted by more than half of another axis: the
+    // triclinic cell above with whole multiples of its vectors added
+    // (b + a, c + 2 (b + a) - a), and one where the third vector must
+    // be brought back against the second before the first (b = (12,
+    // 29, 0), c = (-10, 5, 31) + 2 b). The normal cell must come out
+    // with no vector tilted by more than half, also on the first call
+    // for a cell (wrapped: how many vectors were brought back).
     struct Case {
       const char* name;
       double cell[9];
       bool cuboid, rotated;
+      int wrapped;
+      double reduced[9];
     };
     const double a = 28.0;
-    Case cases[3] = {{"rectangular cell", {26, 0, 0, 0, 29, 0, 0, 0, 31}, true, false},
-                     {"triclinic cell", {26, 0, 0, 3, 29, 0, -4, 5, 31}, false, false},
-                     {"rotated cubic cell", {}, false, true}};
+    Case cases[5] = {{"rectangular cell", {26, 0, 0, 0, 29, 0, 0, 0, 31}, true, false, 0, {}},
+                     {"triclinic cell", {26, 0, 0, 3, 29, 0, -4, 5, 31}, false, false, 0, {}},
+                     {"rotated cubic cell", {}, false, true, 0, {}},
+                     {"cell tilted beyond half", {26, 0, 0, 29, 29, 0, 28, 63, 31}, false, false, 3,
+                      {26, 0, 0, 3, 29, 0, -4, 5, 31}},
+                     {"cell tilted beyond half, 2", {26, 0, 0, 12, 29, 0, 14, 63, 31}, false, false, 1,
+                      {26, 0, 0, 12, 29, 0, -10, 5, 31}}};
     for (int q = 0; q < 9; ++q) cases[2].cell[q] = a * rot[q];
 
-    ermod::NormalCell nc;
     for (const Case& cs : cases) {
+      ermod::NormalCell nc;  // nothing left from another cell
       R cell[9];
       for (int q = 0; q < 9; ++q) cell[q] = R(cs.cell[q]);
       std::vector<R> pos(3 * natom), out(3 * natom, R(-999));
@@ -721,8 +734,16 @@ int main() {
       const ermod::NormalizeReport rep =
           ermod::normalize_periodic(cell, natom, pos.data(), R(12), R(12), nc, out.data());
 
-      bool ok = (rep.rotated == (cs.rotated ? 1 : 0)) && rep.tilt_wrapped == 0 && !rep.cell_too_small &&
+      bool ok = (rep.rotated == (cs.rotated ? 1 : 0)) && rep.tilt_wrapped == cs.wrapped && !rep.cell_too_small &&
                 (nc.is_cuboid == cs.cuboid);
+      // no vector tilted by more than half of another axis; and for a
+      // cell that was, the cell it is a tilted form of
+      if (std::fabs(nc.cell[3]) > 0.5 * nc.cell[0] + 1e-3 || std::fabs(nc.cell[6]) > 0.5 * nc.cell[0] + 1e-3 ||
+          std::fabs(nc.cell[7]) > 0.5 * nc.cell[4] + 1e-3)
+        ok = false;
+      if (cs.wrapped > 0)
+        for (int q = 0; q < 9; ++q)
+          if (std::fabs(double(nc.cell[q]) - cs.reduced[q]) > 1e-4) ok = false;
       // upper triangular, positive diagonal
       const double small = dbl ? 1e-12 : 1e-4;
       if (std::fabs(nc.cell[1]) > small || std::fabs(nc.cell[2]) > small || std::fabs(nc.cell[5]) > small) ok = false;
@@ -767,7 +788,7 @@ int main() {
             d0[d] = double(pos[3 * i + d]) - double(pos[3 * j + d]);
             d1[d] = double(out[3 * i + d]) - double(out[3 * j + d]);
           }
-          worst_dist = std::max(worst_dist, std::fabs(shortest(cs.cell, d0) - shortest(ncell, d1)));
+          worst_dist = std::max(worst_dist, std::fabs(shortest(cs.wrapped > 0 ? cs.reduced : cs.cell, d0) - shortest(ncell, d1)));
         }
       char what[112];
       std::snprintf(what, sizeof(what), "normal coordinates, %s: outside by %.1e, distances off by %.1e", cs.name,
@@ -794,7 +815,7 @@ int main() {
           for (int j = i + 1; j < ns; ++j) {
             double d0[3];
             for (int d = 0; d < 3; ++d) d0[d] = double(mol[3 * i + d]) - double(mol[3 * j + d]);
-            const double r = shortest(cs.cell, d0);
+            const double r = shortest(cs.wrapped > 0 ? cs.reduced : cs.cell, d0);
             want -= double(q[i]) * double(q[j]) * std::erf(kappa * r) / r;
           }
         }
@@ -804,6 +825,7 @@ int main() {
     }
 
     // a cutoff longer than half of a cell edge is reported
+    ermod::NormalCell nc;
     {
       const R cell[9] = {26, 0, 0, 0, 29, 0, 0, 0, 31};
       std::vector<R> pos(3 * natom, R(1)), out(3 * natom);

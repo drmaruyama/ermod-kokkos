@@ -102,22 +102,42 @@ NormalizeReport normalize_periodic(const real_t cell[9], const int natom, const 
     if (at(nc.cell, 1, 1) < real_t(0))
       for (int a = 1; a <= 3; ++a) at(nc.cell, a, i) = -at(nc.cell, a, i);
 
-  // NOTE: nc.invcell is not yet that of this cell at this point: the
-  // Fortran source sets invcell_normal further down, so the three
-  // corrections below use the value left by the previous call (and
-  // whatever the memory holds on the first one; zero here, which makes
-  // the correction a no-op). Kept as it is.
+  // A cell vector tilted by more than half of another axis is brought
+  // back by a whole multiple of that axis: the third vector against
+  // the second, then against the first, and the second against the
+  // first. In that order each step leaves the earlier ones as they are
+  // (the second vector has no third component, the first only a
+  // first), so that afterwards no vector is tilted by more than half.
+  //
+  // The energies do not need this to be right. They bring a vector
+  // between two sites back one cell vector at a time, the third first:
+  // in an upper triangular cell that ends at the one image inside the
+  // box of the three diagonal lengths, whatever the tilts are, and
+  // with a cutoff of at most half of each diagonal length (tested
+  // below) an image within the cutoff is that one. What the reduction
+  // does is keep the numbers of that search small, and so its rounding.
+  //
+  // The Fortran source brought the second vector back first and the
+  // third against the second last, which can tilt the third against
+  // the first again; and it took the whole multiple from the inverse
+  // lengths of the cell of the previous call, since those of this
+  // cell are set further down (on the first call from memory that had
+  // not been set). The last digits of the energies then depended on
+  // the configuration read before. Corrected here: the normal cell is
+  // a function of the given cell alone. A cell that is not tilted by
+  // more than half is not touched, then as now.
   auto wrap_back = [&nc, &report](const int col, const int by, const int row) {
     if (std::abs(at(nc.cell, row, col)) >
         static_cast<real_t>(0.5) * at(nc.cell, row, row) + cutoff_thres) {
       ++report.tilt_wrapped;
-      const real_t n = std::round(at(nc.cell, row, col) * nc.invcell[by - 1]);
+      const real_t inverse = real_t(1) / std::abs(at(nc.cell, row, row));
+      const real_t n = std::round(at(nc.cell, row, col) * inverse);
       for (int a = 1; a <= 3; ++a) at(nc.cell, a, col) = at(nc.cell, a, col) - at(nc.cell, a, by) * n;
     }
   };
-  wrap_back(2, 1, 1);
-  wrap_back(3, 1, 1);
   wrap_back(3, 2, 2);
+  wrap_back(3, 1, 1);
+  wrap_back(2, 1, 1);
 
   const real_t cutoff = std::min(elecut, upljcut);
   for (int i = 1; i <= 3; ++i)
