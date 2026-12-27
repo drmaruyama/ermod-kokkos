@@ -1557,10 +1557,25 @@ void real_space_energy(const char* label, const ermod::PairParams& params,
       real_times().seconds[RealTimes::spheres] += sphere_timer.seconds();
       sphere_timer.reset();
     }
+    // In a solution system the solvent molecules of the call include
+    // the solute molecules themselves (their pairs with themselves are
+    // left out later). The sphere of such a molecule has just been
+    // made, from the same sites: it is taken from there, since made
+    // here it is one thread going through all the sites of the solute
+    // twice, which the other threads then wait for (0.09 ms a call for
+    // a solute of 272 sites, against 0.01 ms for 10000 water molecules
+    // alone).
+    const bool solute_among_solvent = use_sltlist && use_tagpt && !shifted_solute && ncnt <= 8;
     Kokkos::parallel_for(
         "ermod::realcal::solvent_spheres", Kokkos::RangePolicy<ermod::ExecSpace>(0, slvmax),
         KOKKOS_LAMBDA(const int k) {
           const int i = use_tagpt ? tagpt(k) : k + 1;
+          if (solute_among_solvent)
+            for (int c = 0; c < ncnt; ++c)
+              if (sltlist(cnt_begin + c) == i) {
+                for (int d = 0; d < 4; ++d) solvent_sphere(d, k) = solute_sphere(d, c);
+                return;
+              }
           molecule_sphere(p, sitepos, mol_begin_index(i - 1) - 1, numsite(i - 1), solvent_sphere, k);
         });
   }
