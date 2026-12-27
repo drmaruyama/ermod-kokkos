@@ -325,6 +325,32 @@ class Erdst {
 
   // histograms and sums
   std::vector<int> insdst_;
+  // what the molecules of all the configurations of a frame give
+  // (reference solvent; see ermod::molecule_sums)
+  ermod::MoleculeSums molecule_sums_;
+  bool use_molecule_sums_ = false;
+  // Measurement, for developers: with the environment variable
+  // ERMOD_ACC_TIMING set, where the time of the accumulation goes is
+  // printed at the end of the run (rank 0).
+  bool acc_timing_ = [] {
+    const char* env = std::getenv("ERMOD_ACC_TIMING");
+    return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+  }();
+  enum AccStep { acc_bins, acc_bins_to_host, acc_molecules, acc_configurations, acc_nstep };
+  double acc_seconds_[acc_nstep] = {0, 0, 0, 0};
+  double acc_clock_ = 0;
+  void acc_lap(const AccStep step) {
+    if (!acc_timing_) return;
+    const double now = acc_now();
+    acc_seconds_[step] += now - acc_clock_;
+    acc_clock_ = now;
+  }
+  void acc_start() {
+    if (acc_timing_) acc_clock_ = acc_now();
+  }
+  static double acc_now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   // correlation matrix: the occupied bins of the solute configurations
   // of the frame, added to ecorr in one go (ermod_ecorr_update)
   std::vector<double> corr_weight_;
@@ -746,6 +772,7 @@ void Erdst::engconst(const int stnum) {
         tagslt_ = m_.sltlist[cnt - 1];
         update_histogram(cnt);
       }
+      acc_lap(acc_configurations);
     } else {
       get_uv_energy_refs(stnum);
       watch_.to(Stopwatch::copy);
@@ -753,7 +780,16 @@ void Erdst::engconst(const int stnum) {
       watch_.to(Stopwatch::accumulate);
       find_bins();
       correlation_clear();
+      // the molecules of all the configurations at once, several
+      // configurations side by side
+      // (where the bins come from a kernel; where the host has to
+      // find them, that search is most of the work)
+      use_molecule_sums_ = device_bins_ && ermod::molecule_sums(m_, slvmax_, tagpt_.data(), tagslt_, maxdst_,
+                                                                uvengy_.data(), bins_.data(), molecule_sums_);
+      acc_lap(acc_molecules);
       for (int cnt = 1; cnt <= maxdst_; ++cnt) update_histogram(cnt);
+      use_molecule_sums_ = false;
+      acc_lap(acc_configurations);
     }
     watch_.to(Stopwatch::correlation);
     correlation_flush();
@@ -925,12 +961,15 @@ void Erdst::get_uv_energy_refs(const int stnum) {
 // The bins of all the energies of the frame, on the device; the host
 // then only counts (update_histogram).
 void Erdst::find_bins() {
+  acc_start();
   if (!device_bins_) return;
   for (int k = 0; k < slvmax_; ++k) bin_species_[k] = m_.uvspec[tagpt_[k] - 1];
   ermod_energy_bins(soln() ? 1 : 0, m_.regular ? 1 : 0, m_.numslv, m_.ermax, EnergyMesh::regions + 2,
                     m_.uvcrd.data(), m_.uvmax.data(), m_.uvsoft.data(), m_.region_idx.data(),
                     m_.region_pecore.data(), bin_species_.data(), maxdst_, slvmax_, dev(uvengy_), dev(bins_));
+  acc_lap(acc_bins);
   dev_to_host(bins_);
+  acc_lap(acc_bins_to_host);
 }
 
 // engproc::update_histogram
@@ -945,7 +984,8 @@ void Erdst::update_histogram(const int cnt) {
       &uvengy_[static_cast<std::size_t>(slvmax_) * (cnt - 1)], slvmax_, tagpt_.data(), tagslt_, insdst_.data(),
       &flceng_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)], slnuv_.data(), minuv_.data(), maxuv_.data(),
       edens_.data(), eself_.data(), totals_, engnmfc, where_pti, where_engval, top_pti, top_engval,
-      device_bins_ ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr);
+      device_bins_ ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr,
+      use_molecule_sums_ ? &molecule_sums_ : nullptr, cnt - 1);
 
   auto show = [](const real_t engval, const int pti) {
     std::printf("  energy of %s for %s-th species\n", fortran::G(static_cast<double>(engval), 12, 4).c_str(),
@@ -974,11 +1014,21 @@ void Erdst::update_histogram(const int cnt) {
   if (p_.corrcal == YES) {
     // ecorr(iduvp, iduv) += engnmfc * insdst(iduv) * insdst(iduvp),
     // done for the whole frame in correlation_flush
+    // (every bin is written to the end of the lists, and the end moves
+    // on only if the bin is occupied: no branch to be guessed wrong)
+    const std::size_t before = corr_bin_.size();
+    corr_bin_.resize(before + static_cast<std::size_t>(m_.ermax));
+    corr_count_.resize(before + static_cast<std::size_t>(m_.ermax));
+    int* const bin_out = corr_bin_.data() + before;
+    int* const count_out = corr_count_.data() + before;
+    std::size_t occupied = 0;
     for (int iduv = 0; iduv < m_.ermax; ++iduv) {
-      if (insdst_[iduv] == 0) continue;
-      corr_bin_.push_back(iduv);
-      corr_count_.push_back(insdst_[iduv]);
+      bin_out[occupied] = iduv;
+      count_out[occupied] = insdst_[iduv];
+      occupied += (insdst_[iduv] != 0) ? 1 : 0;
     }
+    corr_bin_.resize(before + occupied);
+    corr_count_.resize(before + occupied);
     if (corr_bin_.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) halt("eng_bug");
     corr_weight_.push_back(engnmfc);
     corr_first_.push_back(static_cast<int>(corr_bin_.size()));
@@ -1180,6 +1230,19 @@ void Erdst::report_times() {
   for (int i = 0; i <= Stopwatch::nphase; ++i) most[i] = mean[i];
   par::reduce(mean, Stopwatch::nphase + 1, par::Op::sum, 0);
   par::reduce(most, Stopwatch::nphase + 1, par::Op::max, 0);
+  // ERMOD_ACC_TIMING: the accumulation of this process, step by step
+  if (myrank_ == 0 && acc_timing_) {
+    static const char* const names[acc_nstep] = {"bins found (kernel)", "bins to the host", "molecules of the frame at once",
+                                                 "configuration by configuration"};
+    double total = 0;
+    for (int i = 0; i < acc_nstep; ++i) total += acc_seconds_[i];
+    std::fprintf(stderr, "\nAccumulation (ERMOD_ACC_TIMING), seconds\n");
+    for (int i = 0; i < acc_nstep; ++i)
+      std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", names[i], acc_seconds_[i],
+                   total > 0 ? 100.0 * acc_seconds_[i] / total : 0.0);
+    std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
+  }
+
   // Process 0 decides whether the table is printed: the environment
   // variable need not reach the other processes, which have taken
   // part in the two sums in any case.

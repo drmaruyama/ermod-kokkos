@@ -25,6 +25,7 @@
 #define ERMOD_HOST_ACCUMULATE_HPP
 
 #include <cstdint>
+#include <vector>
 
 #include "ene_param.hpp"
 #include "energy_mesh.hpp"
@@ -125,6 +126,12 @@ void normalize_block(const EneParam& p, const EnergyMesh& mesh, int division, do
 //              already known (as iduv of getiduv), 0 where not; a
 //              known bin must be the one getiduv would give, and never
 //              the last bin of a species
+//   sums, configuration : null, or what molecule_sums found for all
+//              the configurations of the frame, and which of them
+//              (from 0) this one is; update_histogram then does not go
+//              through the molecules again, except those whose bin is
+//              not known. The result is the same.
+struct MoleculeSums;
 AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const EnergyMesh& mesh,
                                   real_t stat_weight_system, real_t stat_weight_solute,
                                   real_t volume, real_t uvengy0, const real_t* uvengy, int slvmax,
@@ -132,7 +139,40 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
                                   real_t* slnuv, real_t* minuv, real_t* maxuv, double* edens,
                                   double* eself, Totals& totals, double& engnmfc, int& where_pti,
                                   real_t& where_engval, int& top_pti, real_t& top_engval,
-                                  const int* bins = nullptr);
+                                  const int* bins = nullptr, const MoleculeSums* sums = nullptr,
+                                  int configuration = 0);
+
+// What update_histogram takes from the molecules of a configuration,
+// found for all the solute configurations of a frame at once: the
+// number of molecules in every bin, and the sum, the smallest and the
+// largest of the energies with every solvent species.
+//
+// Going through the molecules of one configuration, each of these is a
+// chain: a sum cannot take its next term before the last one is added,
+// a bin that is met twice in a row cannot be counted up again before
+// the first count is stored. The chains of different configurations do
+// not wait for each other, so several configurations are gone through
+// side by side, each in the order of its molecules: the sums are the
+// same to the last bit, several times sooner.
+struct MoleculeSums {
+  int nconf = 0, numslv = 0, ermax = 0;
+  std::vector<int> species;         // (slvmax) solvent species of every slot, 0 for the solute itself
+  std::vector<int> run_first;       // slots of the same species that follow each other: where each run starts, and slvmax
+  std::vector<int> insdst;          // (ermax, nconf) molecules in every bin, those whose bin is known
+  std::vector<real_t> flceng;       // (numslv, nconf) sum of the energies with every species
+  std::vector<real_t> minuv, maxuv; // (numslv, nconf) their range; +infinity and -infinity where there are none
+  std::vector<int> open_first;      // (nconf + 1)
+  std::vector<int> open;            // the slots, from 0, whose bin is not known: open(open_first(c) .. open_first(c + 1) - 1), ascending
+};
+// uvengy and bins are (slvmax, nconf), bins as for update_histogram and
+// not null: where the bin of every molecule has yet to be found, that
+// search is most of the work and there is little to gain. All the
+// configurations must have the same solute tagslt.
+// False, with nothing to be used in sums, if a solvent molecule has no
+// solvent species: update_histogram then has to go through the
+// molecules itself, and reports it.
+bool molecule_sums(const EnergyMesh& mesh, int slvmax, const int* tagpt, int tagslt, int nconf,
+                   const real_t* uvengy, const int* bins, MoleculeSums& sums);
 
 // Is solute molecule tagslt outside the region or the range of
 // structures that the settings restrict the analysis to? The geometry

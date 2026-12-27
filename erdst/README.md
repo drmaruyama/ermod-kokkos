@@ -224,10 +224,13 @@ the rest), waiting for the device first, and prints the sums to
 standard error at the end of the run. `ERMOD_CORR_TIMING` does the
 same for the update of the correlation matrix (lists on the host,
 lists to the device, table, additions) and prints the sizes that
-decide its work, and `ERMOD_REAL_TIMING` for the real-space part
+decide its work, `ERMOD_REAL_TIMING` for the real-space part
 (spheres, list of pairs, list of sites, energies, sums), with the
-numbers of pairs and sites listed. It is how the largest steps were
-found; the results are the same with and without them.
+numbers of pairs and sites listed, and `ERMOD_ACC_TIMING` for the
+accumulation (bins found by the kernel, bins to the host, the
+molecules of the frame, configuration by configuration). It is how
+the largest steps were found; the results are the same with and
+without them.
 
 After a change that is meant to alter results, the references are
 renewed by copying `aveuv.tt`, `weight_*`, `uvrange.tt` and `flcuv.tt`

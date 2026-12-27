@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <cstring>
 #include <vector>
 
@@ -182,6 +184,151 @@ void normalize_block(const EneParam& p, const EnergyMesh& mesh, const int divisi
   }
 }
 
+bool molecule_sums(const EnergyMesh& mesh, const int slvmax, const int* tagpt, const int tagslt, const int nconf,
+                   const real_t* uvengy, const int* bins, MoleculeSums& sums) {
+  const int numslv = mesh.numslv, ermax = mesh.ermax;
+  sums.nconf = nconf;
+  sums.numslv = numslv;
+  sums.ermax = ermax;
+
+  // ---- the species of every slot, and the runs of the same species
+  sums.species.resize(slvmax);
+  sums.run_first.clear();
+  for (int k = 0; k < slvmax; ++k) {
+    const int i = tagpt[k];
+    int pti = 0;
+    if (i != tagslt) {
+      pti = mesh.uvspec[i - 1];
+      if (pti <= 0) return false;
+    }
+    sums.species[k] = pti;
+    if (k == 0 || pti != sums.species[k - 1]) sums.run_first.push_back(k);
+  }
+  const int nrun = static_cast<int>(sums.run_first.size());
+  sums.run_first.push_back(slvmax);
+
+  const real_t infinity = std::numeric_limits<real_t>::infinity();
+  const std::size_t per_conf = static_cast<std::size_t>(numslv);
+  sums.flceng.assign(per_conf * nconf, real_t(0));
+  sums.minuv.assign(per_conf * nconf, infinity);
+  sums.maxuv.assign(per_conf * nconf, -infinity);
+
+  // ---- sum of the energies with every species: `side` configurations
+  // side by side, each in the order of its molecules
+  constexpr int side = 8;
+  for (int c0 = 0; c0 < nconf; c0 += side) {
+    const int n = (nconf - c0 < side) ? nconf - c0 : side;
+    // (the places that are left over do the last configuration again,
+    // and what they find is dropped)
+    const real_t* col[side];
+    for (int l = 0; l < side; ++l) col[l] = uvengy + static_cast<std::size_t>(slvmax) * (c0 + (l < n ? l : n - 1));
+    for (int r = 0; r < nrun; ++r) {
+      const int pti = sums.species[sums.run_first[r]];
+      if (pti == 0) continue;
+      real_t sum[side];
+      for (int l = 0; l < side; ++l) sum[l] = sums.flceng[per_conf * (c0 + (l < n ? l : n - 1)) + (pti - 1)];
+      const int k1 = sums.run_first[r + 1];
+      for (int k = sums.run_first[r]; k < k1; ++k)
+        for (int l = 0; l < side; ++l) sum[l] = sum[l] + col[l][k];
+      for (int l = 0; l < n; ++l) sums.flceng[per_conf * (c0 + l) + (pti - 1)] = sum[l];
+    }
+  }
+
+  // ---- smallest and largest energy with every species. The order of
+  // the molecules does not matter for these, except where the result
+  // is zero: of a positive and a negative zero, the one met first
+  // stays. So `lanes` molecules of a configuration are compared side
+  // by side, and a run whose result is zero is gone through once more
+  // in order (as is a short run from the start).
+  constexpr int lanes = 32;
+  for (int c = 0; c < nconf; ++c) {
+    const real_t* const e = uvengy + static_cast<std::size_t>(slvmax) * c;
+    for (int r = 0; r < nrun; ++r) {
+      const int pti = sums.species[sums.run_first[r]];
+      if (pti == 0) continue;
+      const int k0 = sums.run_first[r], k1 = sums.run_first[r + 1];
+      real_t low = infinity, high = -infinity;
+      if (k1 - k0 < 4 * lanes) {
+        // a short run: in order
+        for (int k = k0; k < k1; ++k) {
+          const real_t pairep = e[k];
+          low = (pairep < low) ? pairep : low;     // std::min(low, pairep)
+          high = (high < pairep) ? pairep : high;  // std::max(high, pairep)
+        }
+      } else {
+        real_t lo[lanes], hi[lanes];
+        for (int j = 0; j < lanes; ++j) {
+          lo[j] = infinity;
+          hi[j] = -infinity;
+        }
+        int k = k0;
+        for (; k + lanes <= k1; k += lanes)
+          for (int j = 0; j < lanes; ++j) {
+            const real_t pairep = e[k + j];
+            lo[j] = (pairep < lo[j]) ? pairep : lo[j];
+            hi[j] = (hi[j] < pairep) ? pairep : hi[j];
+          }
+        for (int j = 0; k < k1; ++k, ++j) {
+          const real_t pairep = e[k];
+          lo[j] = (pairep < lo[j]) ? pairep : lo[j];
+          hi[j] = (hi[j] < pairep) ? pairep : hi[j];
+        }
+        low = lo[0];
+        high = hi[0];
+        for (int j = 1; j < lanes; ++j) {
+          low = (lo[j] < low) ? lo[j] : low;
+          high = (high < hi[j]) ? hi[j] : high;
+        }
+        if (low == real_t(0)) {
+          low = infinity;
+          for (int q = k0; q < k1; ++q) low = (e[q] < low) ? e[q] : low;
+        }
+        if (high == real_t(0)) {
+          high = -infinity;
+          for (int q = k0; q < k1; ++q) high = (high < e[q]) ? e[q] : high;
+        }
+      }
+      // with what the earlier runs of the species gave
+      const std::size_t at = per_conf * c + (pti - 1);
+      sums.minuv[at] = (low < sums.minuv[at]) ? low : sums.minuv[at];
+      sums.maxuv[at] = (sums.maxuv[at] < high) ? high : sums.maxuv[at];
+    }
+  }
+
+  // ---- the molecules in every bin where the bin is known, `beside`
+  // configurations side by side; the slots where it is not, in order
+  sums.open.clear();
+  sums.open_first.assign(static_cast<std::size_t>(nconf) + 1, 0);
+  sums.insdst.assign(static_cast<std::size_t>(ermax) * nconf, 0);
+  constexpr int beside = 4;
+  std::vector<int> pending[beside];
+  for (int c0 = 0; c0 < nconf; c0 += beside) {
+    const int n = (nconf - c0 < beside) ? nconf - c0 : beside;
+    int* hist[beside];
+    const int* bin[beside];
+    for (int l = 0; l < n; ++l) {
+      hist[l] = &sums.insdst[static_cast<std::size_t>(ermax) * (c0 + l)];
+      bin[l] = bins + static_cast<std::size_t>(slvmax) * (c0 + l);
+      pending[l].clear();
+    }
+    for (int k = 0; k < slvmax; ++k) {
+      if (sums.species[k] == 0) continue;
+      for (int l = 0; l < n; ++l) {
+        const int iduv = bin[l][k];
+        if (iduv > 0)
+          hist[l][iduv - 1] = hist[l][iduv - 1] + 1;
+        else
+          pending[l].push_back(k);
+      }
+    }
+    for (int l = 0; l < n; ++l) {
+      sums.open.insert(sums.open.end(), pending[l].begin(), pending[l].end());
+      sums.open_first[c0 + l + 1] = static_cast<int>(sums.open.size());
+    }
+  }
+  return true;
+}
+
 AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const EnergyMesh& mesh,
                                   const real_t stat_weight_system, const real_t stat_weight_solute,
                                   const real_t volume, const real_t uvengy0, const real_t* uvengy,
@@ -189,7 +336,8 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
                                   real_t* flceng, real_t* slnuv, real_t* minuv, real_t* maxuv,
                                   double* edens, double* eself, Totals& totals, double& engnmfc,
                                   int& where_pti, real_t& where_engval, int& top_pti,
-                                  real_t& top_engval, const int* bins) {
+                                  real_t& top_engval, const int* bins, const MoleculeSums* sums,
+                                  const int configuration) {
   using S = AccumulateStatus;
   const real_t warn_threshold = ERMOD_WP(1.0e3);
   where_pti = -1;
@@ -255,35 +403,61 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
 
   // ---- solute-solvent energies: how many molecules in each bin, and
   // the sum per species
-  for (int q = 0; q < mesh.ermax; ++q) insdst[q] = 0;
-  for (int q = 0; q < mesh.numslv; ++q) flceng[q] = 0;
-  for (int k = 0; k < slvmax; ++k) {
-    const int i = tagpt[k];
-    if (i == tagslt) continue;
-    const int pti = mesh.uvspec[i - 1];
-    if (pti <= 0) return S::eng_cns;
+  if (sums == nullptr) {
+    for (int q = 0; q < mesh.ermax; ++q) insdst[q] = 0;
+    for (int q = 0; q < mesh.numslv; ++q) flceng[q] = 0;
+    for (int k = 0; k < slvmax; ++k) {
+      const int i = tagpt[k];
+      if (i == tagslt) continue;
+      const int pti = mesh.uvspec[i - 1];
+      if (pti <= 0) return S::eng_cns;
 
-    const real_t pairep = uvengy[k];
-    int iduv = (bins != nullptr) ? bins[k] : 0;
-    if (iduv <= 0) {
-      const S st = bin_of(pti, pairep, iduv);
+      const real_t pairep = uvengy[k];
+      int iduv = (bins != nullptr) ? bins[k] : 0;
+      if (iduv <= 0) {
+        const S st = bin_of(pti, pairep, iduv);
+        if (st != S::ok) return st;
+      }
+
+      insdst[iduv - 1] = insdst[iduv - 1] + 1;
+      flceng[pti - 1] = flceng[pti - 1] + pairep;
+      minuv[pti] = std::min(minuv[pti], pairep);
+      maxuv[pti] = std::max(maxuv[pti], pairep);
+    }
+  } else {
+    // molecule_sums went through the molecules; what is left are those
+    // whose bin is not known, in their order
+    const std::size_t c = static_cast<std::size_t>(configuration);
+    const int* const counted = &sums->insdst[static_cast<std::size_t>(mesh.ermax) * c];
+    for (int q = 0; q < mesh.ermax; ++q) insdst[q] = counted[q];
+    const auto place = [&](const int k) {
+      int iduv = 0;
+      const S st = bin_of(sums->species[k], uvengy[k], iduv);
+      if (st == S::ok) insdst[iduv - 1] = insdst[iduv - 1] + 1;
+      return st;
+    };
+    for (int o = sums->open_first[c]; o < sums->open_first[c + 1]; ++o) {
+      const S st = place(sums->open[o]);
       if (st != S::ok) return st;
     }
-
-    insdst[iduv - 1] = insdst[iduv - 1] + 1;
-    flceng[pti - 1] = flceng[pti - 1] + pairep;
-    minuv[pti] = std::min(minuv[pti], pairep);
-    maxuv[pti] = std::max(maxuv[pti], pairep);
+    for (int q = 0; q < mesh.numslv; ++q) {
+      const std::size_t at = static_cast<std::size_t>(mesh.numslv) * c + q;
+      flceng[q] = sums->flceng[at];
+      minuv[q + 1] = std::min(minuv[q + 1], sums->minuv[at]);
+      maxuv[q + 1] = std::max(maxuv[q + 1], sums->maxuv[at]);
+    }
   }
 
   if (soln)
     for (int q = 0; q < mesh.numslv; ++q)
       slnuv[q] = static_cast<real_t>(static_cast<double>(slnuv[q]) + static_cast<double>(flceng[q]) * engnmfc);
 
+  // (the sum is worked out for every bin and kept only for an occupied
+  // one: no branch to be guessed wrong, and the same numbers)
   for (int q = 0; q < mesh.ermax; ++q) {
     const int k = insdst[q];
-    if (k == 0) continue;
-    edens[q] = edens[q] + engnmfc * static_cast<double>(static_cast<float>(k));
+    const double added = edens[q] + engnmfc * static_cast<double>(static_cast<float>(k));
+    edens[q] = (k != 0) ? added : edens[q];
   }
   return S::ok;
 }

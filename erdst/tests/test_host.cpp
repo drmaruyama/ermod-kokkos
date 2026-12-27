@@ -1931,6 +1931,134 @@ int main() {
       expect(ok, "accumulation: energies outside the mesh");
     }
 
+    {
+      // ---- the molecules of all the configurations of a frame at once
+      // (molecule_sums), against update_histogram going through them
+      // one configuration at a time: every number it gives, bit for
+      // bit. 613 slots of the six molecules in runs and mixed, one of
+      // them the solute; 21 configurations (not a multiple of the 8 and
+      // 16 that are done side by side); energies inside the mesh, far
+      // above it and in the last bin; the bins known for four in five,
+      // for none (with zeros of both signs as the smallest and largest
+      // energies), and an energy below the mesh among the unknown.
+      const int slvmax = 613, tagslt = 7, nconf = 21;
+      std::uint64_t state = 0x9E3779B97F4A7C15ull;
+      const auto uniform = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return double(state >> 11) / 9007199254740992.0;
+      };
+      std::vector<int> tagpt(slvmax);
+      for (int k = 0; k < slvmax; ++k) tagpt[k] = (k < 300) ? 1 + k / 60 : 1 + int(6 * uniform());
+      tagpt[417] = tagslt;
+      bool same = true;
+      int cases = 0;
+      for (int variant = 0; variant < 3; ++variant) {
+        std::vector<R> uv(std::size_t(slvmax) * nconf);
+        std::vector<int> bins(uv.size(), 0);
+        for (int c = 0; c < nconf; ++c)
+          for (int k = 0; k < slvmax; ++k) {
+            const std::size_t at = std::size_t(slvmax) * c + k;
+            const double u = uniform();
+            R e = R(-3.4 + 4.8 * uniform());
+            if (u < 0.02) e = R(5.0e12);
+            if (u > 0.98) e = R(400.0 + 500.0 * uniform());
+            if (u > 0.45 && u < 0.5) e = R(0);
+            uv[at] = e;
+            if (tagpt[k] == tagslt) continue;
+            int iduv = 0;
+            bool top = false;
+            const bool fine = ermod::getiduv(m, p.slttype, m.uvspec[tagpt[k] - 1], e, iduv, top) == ermod::MeshStatus::ok;
+            if (fine && !top && uniform() < 0.8) bins[at] = iduv;
+          }
+        if (variant == 2) {
+          // below the mesh, in a slot whose bin is not known
+          const std::size_t at = std::size_t(slvmax) * 13 + 200;
+          uv[at] = R(-500.0);
+          bins[at] = 0;
+        }
+        if (variant == 1) {
+          // no bin known; zeros of both signs, as the smallest and the
+          // largest energy of a species in some configurations
+          std::fill(bins.begin(), bins.end(), 0);
+          for (int c = 0; c < nconf; ++c)
+            for (int k = 0; k < slvmax; ++k) {
+              const std::size_t at = std::size_t(slvmax) * c + k;
+              const int species = (tagpt[k] == tagslt) ? 0 : m.uvspec[tagpt[k] - 1];
+              if (species == 2 && c % 3 == 0) uv[at] = (uniform() < 0.5) ? R(0) : R(-0.0);
+              if (species == 3 && c % 3 == 1) uv[at] = (uv[at] > 0) ? ((k % 2 == 0) ? R(-0.0) : R(0)) : uv[at];
+              if (species == 1 && c % 3 == 2) uv[at] = (uv[at] < 0) ? ((k % 2 == 0) ? R(0) : R(-0.0)) : uv[at];
+            }
+        }
+        const int* const known = bins.data();
+
+        struct Sums {
+          std::vector<int> insdst;
+          std::vector<R> flceng, minuv, maxuv, slnuv;
+          std::vector<double> edens, eself;
+          ermod::Totals totals{0, 0, 0, 0, 0};
+        };
+        const auto fresh = [&]() {
+          Sums a;
+          a.insdst.assign(m.ermax, -1);
+          a.flceng.assign(m.numslv, R(-9));
+          a.minuv.assign(m.numslv + 1, std::numeric_limits<R>::max());
+          a.maxuv.assign(m.numslv + 1, -std::numeric_limits<R>::max());
+          a.slnuv.assign(m.numslv, R(0));
+          a.edens.assign(m.ermax, 0.0);
+          a.eself.assign(m.esmax, 0.0);
+          return a;
+        };
+        Sums one = fresh(), all = fresh();
+        ermod::MoleculeSums sums;
+        const bool usable = ermod::molecule_sums(m, slvmax, tagpt.data(), tagslt, nconf, uv.data(), known, sums);
+        same = same && usable;
+        for (int c = 0; c < nconf && usable; ++c) {
+          double w1 = 0, w2 = 0;
+          int where1 = 0, where2 = 0, top1 = 0, top2 = 0;
+          R wv1 = 0, wv2 = 0, tv1 = 0, tv2 = 0;
+          const R e0 = R(-2.5 + 0.1 * c);
+          const S s1 = ermod::update_histogram(p, t, m, R(1.25), R(0.8), volume, e0, &uv[std::size_t(slvmax) * c], slvmax,
+                                               tagpt.data(), tagslt, one.insdst.data(), one.flceng.data(),
+                                               one.slnuv.data(), one.minuv.data(), one.maxuv.data(), one.edens.data(),
+                                               one.eself.data(), one.totals, w1, where1, wv1, top1, tv1,
+                                               known != nullptr ? known + std::size_t(slvmax) * c : nullptr);
+          const S s2 = ermod::update_histogram(p, t, m, R(1.25), R(0.8), volume, e0, &uv[std::size_t(slvmax) * c], slvmax,
+                                               tagpt.data(), tagslt, all.insdst.data(), all.flceng.data(),
+                                               all.slnuv.data(), all.minuv.data(), all.maxuv.data(), all.edens.data(),
+                                               all.eself.data(), all.totals, w2, where2, wv2, top2, tv2,
+                                               known != nullptr ? known + std::size_t(slvmax) * c : nullptr, &sums, c);
+          ++cases;
+          same = same && s1 == s2 && where1 == where2 && top1 == top2 && std::memcmp(&wv1, &wv2, sizeof(R)) == 0 &&
+                 std::memcmp(&tv1, &tv2, sizeof(R)) == 0 && std::memcmp(&w1, &w2, sizeof(double)) == 0;
+          if (variant == 2 && c == 13) {
+            same = same && s1 == S::eng_min && where1 == m.uvspec[tagpt[200] - 1] && wv1 == R(-500.0);
+            break;  // the program stops here
+          }
+          same = same && s1 == S::ok && one.insdst == all.insdst &&
+                 std::memcmp(one.flceng.data(), all.flceng.data(), one.flceng.size() * sizeof(R)) == 0 &&
+                 std::memcmp(one.minuv.data(), all.minuv.data(), one.minuv.size() * sizeof(R)) == 0 &&
+                 std::memcmp(one.maxuv.data(), all.maxuv.data(), one.maxuv.size() * sizeof(R)) == 0 &&
+                 std::memcmp(one.edens.data(), all.edens.data(), one.edens.size() * sizeof(double)) == 0 &&
+                 std::memcmp(one.eself.data(), all.eself.data(), one.eself.size() * sizeof(double)) == 0 &&
+                 std::memcmp(&one.totals, &all.totals, sizeof(ermod::Totals)) == 0;
+        }
+      }
+      // a solvent molecule without a solvent species: not for
+      // molecule_sums, and update_histogram says so
+      {
+        std::vector<R> uv(std::size_t(slvmax), R(0.5));
+        ermod::MoleculeSums sums;
+        const bool no_species = (m.uvspec[tagslt - 1] <= 0);
+        std::vector<int> none(std::size_t(slvmax), 0);
+        same = same && (!no_species || !ermod::molecule_sums(m, slvmax, tagpt.data(), 99, 1, uv.data(), none.data(), sums));
+      }
+      char what[160];
+      std::snprintf(what, sizeof(what), "accumulation: the molecules of a frame at once, %d configurations: same bits", cases);
+      expect(same, what);
+    }
+
     // ---- solution: two solute molecules that are a solvent species
     // to each other, five waters
     ermod::load_ene_param((dir + "mesh_soln/parameters_er").c_str(), p, message);
