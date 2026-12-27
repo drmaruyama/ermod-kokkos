@@ -45,7 +45,31 @@
 #define ERMOD_ALWAYS_INLINE inline
 #endif
 
+#include <cmath>
+
 namespace ermod {
+
+// std::floor, std::abs, std::sqrt and std::round as calls the compiler
+// is sure to take into a loop compiled for other instructions
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
+ERMOD_ALWAYS_INLINE float floor_of(const float v) { return __builtin_floorf(v); }
+ERMOD_ALWAYS_INLINE double floor_of(const double v) { return __builtin_floor(v); }
+ERMOD_ALWAYS_INLINE float abs_of(const float v) { return __builtin_fabsf(v); }
+ERMOD_ALWAYS_INLINE double abs_of(const double v) { return __builtin_fabs(v); }
+ERMOD_ALWAYS_INLINE float sqrt_of(const float v) { return __builtin_sqrtf(v); }
+ERMOD_ALWAYS_INLINE double sqrt_of(const double v) { return __builtin_sqrt(v); }
+ERMOD_ALWAYS_INLINE float round_of(const float v) { return __builtin_roundf(v); }
+ERMOD_ALWAYS_INLINE double round_of(const double v) { return __builtin_round(v); }
+#else
+inline float floor_of(const float v) { return std::floor(v); }
+inline double floor_of(const double v) { return std::floor(v); }
+inline float abs_of(const float v) { return std::abs(v); }
+inline double abs_of(const double v) { return std::abs(v); }
+inline float sqrt_of(const float v) { return std::sqrt(v); }
+inline double sqrt_of(const double v) { return std::sqrt(v); }
+inline float round_of(const float v) { return std::round(v); }
+inline double round_of(const double v) { return std::round(v); }
+#endif
 
 enum class HostIsa { generic = 0, avx2 = 1, avx512 = 2 };
 

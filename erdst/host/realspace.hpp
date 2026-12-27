@@ -25,6 +25,7 @@
 #ifndef ERMOD_HOST_REALSPACE_HPP
 #define ERMOD_HOST_REALSPACE_HPP
 
+#include <cstddef>
 #include "pair_params.hpp"
 #include "real.hpp"
 
@@ -63,6 +64,11 @@ void gmx_switching_force_params(int pow, real_t lwljcut, real_t upljcut, real_t&
 //   bare : bare 1/r Coulomb, i.e. no Ewald screening
 PairParams make_pair_params(int boxshp, real_t elecut, real_t lwljcut, real_t upljcut,
                             real_t screen, int ljswitch, bool bare, const NormalCell& nc);
+
+// For the tests: the last step of normalize_periodic, every site into
+// the box of the cell lengths, site by site (normalize_periodic takes
+// a few hundred sites at a time; the two agree to the last bit).
+void wrap_sites_by_site(const NormalCell& nc, std::ptrdiff_t natom, real_t* pos);
 
 // Ewald correction within one molecule of nsite sites: the self term
 // of every site and the screened interaction of every pair of sites,

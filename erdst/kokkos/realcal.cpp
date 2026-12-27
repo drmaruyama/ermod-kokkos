@@ -1027,6 +1027,10 @@ bool real_timing() {
 struct RealTimes {
   enum Step { spheres, list, count, fill, energy, sum, nstep };
   double seconds[nstep] = {0, 0, 0, 0, 0, 0};
+  // the preparation (realspace.cpp): coordinates into the cell on the
+  // host, and to the device
+  double prepare[2] = {0, 0};
+  long prepared = 0;
   long calls = 0, with_sites = 0;
   double pairs = 0, listed = 0, sites = 0;
 };
@@ -1036,6 +1040,11 @@ RealTimes& real_times() {
 }
 void real_times_print() {
   RealTimes& t = real_times();
+  if (real_timing() && t.prepared > 0)
+    std::fprintf(stderr,
+                 "\nReal space, coordinates (ERMOD_REAL_TIMING): %ld times, seconds\n"
+                 "   %-38s %8.3f\n   %-38s %8.3f\n",
+                 t.prepared, "sites into the cell (host)", t.prepare[0], "coordinates to the device", t.prepare[1]);
   if (real_timing() && t.calls > 0) {
     static const char* const names[RealTimes::nstep] = {
         "spheres of the molecules", "list of the pairs of molecules", "sites within reach counted",
@@ -1561,6 +1570,15 @@ std::int64_t ermod_realcal_skipped() { return pretest_skipped(); }
 // the sites too, negative = as the program decides; and the numbers of
 // pairs and of sites the last call listed.
 void ermod_realcal_set_list(int way) { list_forced() = (way >= 0 && way <= 2) ? way : -1; }
+
+// For ERMOD_REAL_TIMING: whether it is set, and the seconds of a
+// preparation (realspace.cpp) on the host (step 0) and on the way to
+// the device (step 1).
+int ermod_realcal_timing() { return real_timing() ? 1 : 0; }
+void ermod_realcal_prepare_time(int step, double seconds) {
+  if (step == 0 || step == 1) real_times().prepare[step] += seconds;
+  if (step == 1) ++real_times().prepared;
+}
 // For the tests: the most sites listed in one call (0: as it was).
 void ermod_realcal_set_site_limit(std::int64_t n) {
   static const std::int64_t usual = site_limit();

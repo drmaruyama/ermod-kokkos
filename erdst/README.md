@@ -143,6 +143,7 @@ of the test has.
 |---|---|
 | spline weights of many sites (`site_splines`, `host/pme.cpp`) | 1.9 times for order 4 with GCC 13; order 6 is not turned into vector instructions by GCC, with or without |
 | self-energy of the solute (`host/realspace.cpp`) | 2.9 times in a rectangular cell, 1.5 times in a triclinic one |
+| all sites into the cell (`normalize_periodic`, `host/realspace.cpp`) | 2.1 times |
 
 Green's function (`pme_greens_function`) is not among them: the
 exponential, a call of the C library for every point, is most of its
@@ -254,7 +255,8 @@ device. `ERMOD_CORR_TIMING` does the
 same for the update of the correlation matrix (lists on the host,
 lists to the device, table, additions) and prints the sizes that
 decide its work, `ERMOD_REAL_TIMING` for the real-space part
-(spheres, list of pairs, list of sites, energies, sums), with the
+(the coordinates brought into the cell on the host and sent to the
+device; spheres, list of pairs, list of sites, energies, sums), with the
 numbers of pairs and sites listed, `ERMOD_ACC_TIMING` for the
 accumulation (bins found or counted by the kernel, what the host
 fetches, the molecules of the frame, configuration by configuration),

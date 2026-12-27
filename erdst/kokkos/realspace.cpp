@@ -52,6 +52,11 @@ void ermod_realcal_refs(const ermod::PairParams* params, int tagslt, int maxdst,
                         const ermod::real_t* charge, const ermod::real_t* sitepos,
                         const ermod::real_t* ljene_mat, const ermod::real_t* ljlensq_mat,
                         ermod::real_t* uvengy);
+// ERMOD_REAL_TIMING (realcal.cpp): whether it is set, and the seconds
+// of a preparation on the host (step 0) and on the way to the device
+// (step 1)
+int ermod_realcal_timing();
+void ermod_realcal_prepare_time(int step, double seconds);
 void ermod_realcal_bare(const ermod::PairParams* params, int tagslt, int cnt, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext, int ljtype_max,
                         const int* tagpt, const int* mol_begin_index, const int* numsite,
@@ -82,7 +87,7 @@ class RealSpace {
     sitepos_ = ermod::DeviceView<real_t**>(
         Kokkos::view_alloc(std::string("ermod::real::sitepos_normal"), Kokkos::WithoutInitializing),
         3, natom);
-    sitepos_h_ = Kokkos::create_mirror_view(sitepos_);
+    sitepos_h_ = ermod::host_copy_of("ermod::real::sitepos_host", sitepos_);
   }
 
   int natom() const { return natom_; }
@@ -99,6 +104,8 @@ class RealSpace {
     screen_ = screen;
     ljswitch_ = ljswitch;
 
+    const bool timing = ermod_realcal_timing() != 0;  // ERMOD_REAL_TIMING
+    Kokkos::Timer timer;
     ermod::NormalizeReport report;
     if (boxshp == ermod::SYS_PERIODIC) {
       report = ermod::normalize_periodic(cell, natom_, sitepos, elecut, upljcut, cell_,
@@ -107,7 +114,12 @@ class RealSpace {
       const std::size_t n = static_cast<std::size_t>(3) * natom_;
       for (std::size_t q = 0; q < n; ++q) sitepos_h_.data()[q] = sitepos[q];
     }
+    if (timing) {
+      ermod_realcal_prepare_time(0, timer.seconds());
+      timer.reset();
+    }
     if (!report.cell_too_small) Kokkos::deep_copy(sitepos_, sitepos_h_);
+    if (timing) ermod_realcal_prepare_time(1, timer.seconds());
     return report;
   }
 
@@ -151,11 +163,9 @@ class RealSpace {
                                    cell_);
   }
 
-  using HostMirror = ermod::DeviceView<real_t**>::host_mirror_type;
-
   int natom_;
   ermod::DeviceView<real_t**> sitepos_;  // (3, natom) normal coordinates
-  HostMirror sitepos_h_;
+  ermod::HostCopy<real_t**> sitepos_h_;  // filled by the host for every configuration
   // Kept from one configuration to the next: see the notes in
   // host/realspace.cpp on what normalize_periodic reads from it.
   ermod::NormalCell cell_;

@@ -59,9 +59,10 @@ real_t dot_col(const real_t* a, const int ca, const real_t* b, const int cb) {
 bool make_cell_uppertriangular(const real_t cell[9], const int natom, const real_t* sitepos,
                                NormalCell& nc, real_t* sitepos_normal) {
   if (at(cell, 2, 1) == real_t(0) && at(cell, 3, 1) == real_t(0) && at(cell, 3, 2) == real_t(0)) {
-    // already upper triangular: what every current MD program writes
+    // already upper triangular: what every current MD program writes.
+    // The coordinates stay where they are; the caller reads them from
+    // sitepos.
     std::copy(cell, cell + 9, nc.cell);
-    std::copy(sitepos, sitepos + 3 * static_cast<std::ptrdiff_t>(natom), sitepos_normal);
     return false;
   }
 
@@ -91,6 +92,100 @@ bool make_cell_uppertriangular(const real_t cell[9], const int natom, const real
           ((real_t(0) + at(q, 1, j) * x[0]) + at(q, 2, j) * x[1]) + at(q, 3, j) * x[2];
   }
   return true;
+}
+
+}  // namespace
+
+// Every site into the box spanned by the diagonal of the cell, one
+// cell vector at a time: z, then y, then x. Each shift is taken from
+// the coordinate before that step changes it. Site by site, as the
+// Fortran source did it.
+void wrap_sites_by_site(const NormalCell& nc, const std::ptrdiff_t natom, real_t* pos) {
+  for (std::ptrdiff_t n = 0; n < natom; ++n) {
+    real_t* x = pos + 3 * n;
+    for (int c = 3; c >= 1; --c) {
+      const real_t shift = std::floor(nc.invcell[c - 1] * x[c - 1]);
+      for (int a = 1; a <= 3; ++a) x[a - 1] = x[a - 1] - at(nc.cell, a, c) * shift;
+    }
+  }
+}
+
+namespace {
+
+// The same for a few hundred sites at a time, the three coordinates
+// in arrays of their own, each step for all the sites before the next:
+// the operations on a site are those of wrap_sites_by_site in the same
+// order (also where an element of the cell is zero), so the values are
+// the same to the last bit. This is made for all the sites of every
+// configuration; compiled for the instructions every processor has and
+// again for AVX2 and AVX-512 (host_isa.hpp).
+// from and to may be the same array.
+ERMOD_ALWAYS_INLINE void wrap_sites_body(const NormalCell& nc, const std::ptrdiff_t natom, const real_t* from,
+                                         real_t* to) {
+  const real_t c11 = nc.cell[0], c21 = nc.cell[1], c31 = nc.cell[2];
+  const real_t c12 = nc.cell[3], c22 = nc.cell[4], c32 = nc.cell[5];
+  const real_t c13 = nc.cell[6], c23 = nc.cell[7], c33 = nc.cell[8];
+  const real_t i1 = nc.invcell[0], i2 = nc.invcell[1], i3 = nc.invcell[2];
+  constexpr std::ptrdiff_t block = 256;
+  real_t x[block], y[block], z[block];
+  for (std::ptrdiff_t first = 0; first < natom; first += block) {
+    const std::ptrdiff_t count = (natom - first < block) ? natom - first : block;
+    const real_t* const q = from + 3 * first;
+    real_t* const p = to + 3 * first;
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+      x[i] = q[3 * i];
+      y[i] = q[3 * i + 1];
+      z[i] = q[3 * i + 2];
+    }
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+      const real_t shift = floor_of(i3 * z[i]);
+      x[i] = x[i] - c13 * shift;
+      y[i] = y[i] - c23 * shift;
+      z[i] = z[i] - c33 * shift;
+    }
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+      const real_t shift = floor_of(i2 * y[i]);
+      x[i] = x[i] - c12 * shift;
+      y[i] = y[i] - c22 * shift;
+      z[i] = z[i] - c32 * shift;
+    }
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+      const real_t shift = floor_of(i1 * x[i]);
+      x[i] = x[i] - c11 * shift;
+      y[i] = y[i] - c21 * shift;
+      z[i] = z[i] - c31 * shift;
+    }
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+      p[3 * i] = x[i];
+      p[3 * i + 1] = y[i];
+      p[3 * i + 2] = z[i];
+    }
+  }
+}
+
+void wrap_sites_plain(const NormalCell& nc, const std::ptrdiff_t natom, const real_t* from, real_t* to) {
+  wrap_sites_body(nc, natom, from, to);
+}
+#if ERMOD_HOST_ISA
+ERMOD_TARGET_AVX2 void wrap_sites_avx2(const NormalCell& nc, const std::ptrdiff_t natom, const real_t* from,
+                                       real_t* to) {
+  wrap_sites_body(nc, natom, from, to);
+}
+ERMOD_TARGET_AVX512 void wrap_sites_avx512(const NormalCell& nc, const std::ptrdiff_t natom, const real_t* from,
+                                           real_t* to) {
+  wrap_sites_body(nc, natom, from, to);
+}
+#endif
+
+void wrap_sites(const NormalCell& nc, const std::ptrdiff_t natom, const real_t* from, real_t* to) {
+#if ERMOD_HOST_ISA
+  switch (host_isa()) {
+    case HostIsa::avx512: wrap_sites_avx512(nc, natom, from, to); return;
+    case HostIsa::avx2: wrap_sites_avx2(nc, natom, from, to); return;
+    default: break;
+  }
+#endif
+  wrap_sites_plain(nc, natom, from, to);
 }
 
 }  // namespace
@@ -151,6 +246,7 @@ NormalizeReport normalize_periodic(const real_t cell[9], const int natom, const 
   for (int i = 1; i <= 3; ++i)
     if (cutoff > at(nc.cell, i, i) * static_cast<real_t>(0.5)) {
       report.cell_too_small = true;
+      if (report.rotated == 0) std::copy(sitepos, sitepos + 3 * static_cast<std::ptrdiff_t>(natom), sitepos_normal);
       return report;
     }
 
@@ -161,15 +257,8 @@ NormalizeReport normalize_periodic(const real_t cell[9], const int natom, const 
                    std::abs(at(cell, 2, 3)) > cuboid_thres);
 
   // ---- move every site into the box spanned by the diagonal of the
-  // cell, one cell vector at a time: z, then y, then x. Each shift is
-  // taken from the coordinate before that step changes it.
-  for (std::ptrdiff_t n = 0; n < natom; ++n) {
-    real_t* x = sitepos_normal + 3 * n;
-    for (int c = 3; c >= 1; --c) {
-      const real_t shift = std::floor(nc.invcell[c - 1] * x[c - 1]);
-      for (int a = 1; a <= 3; ++a) x[a - 1] = x[a - 1] - at(nc.cell, a, c) * shift;
-    }
-  }
+  // cell
+  wrap_sites(nc, natom, report.rotated != 0 ? sitepos_normal : sitepos, sitepos_normal);
   return report;
 }
 
@@ -222,36 +311,6 @@ PairParams make_pair_params(const int boxshp, const real_t elecut, const real_t 
 }
 
 namespace {
-
-// std::abs, std::sqrt and std::round as calls the compiler is sure to
-// take into a loop compiled for other instructions (host_isa.hpp)
-ERMOD_ALWAYS_INLINE real_t abs_of(const real_t v) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(ERMOD_DOUBLE_PRECISION)
-  return __builtin_fabsf(v);
-#elif defined(__GNUC__) || defined(__clang__)
-  return __builtin_fabs(v);
-#else
-  return std::abs(v);
-#endif
-}
-ERMOD_ALWAYS_INLINE real_t sqrt_of(const real_t v) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(ERMOD_DOUBLE_PRECISION)
-  return __builtin_sqrtf(v);
-#elif defined(__GNUC__) || defined(__clang__)
-  return __builtin_sqrt(v);
-#else
-  return std::sqrt(v);
-#endif
-}
-ERMOD_ALWAYS_INLINE real_t round_of(const real_t v) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(ERMOD_DOUBLE_PRECISION)
-  return __builtin_roundf(v);
-#elif defined(__GNUC__) || defined(__clang__)
-  return __builtin_round(v);
-#else
-  return std::round(v);
-#endif
-}
 
 // The vector between two sites to its image in the box of the cell
 // lengths, and the length of that.

@@ -904,8 +904,15 @@ void Erdst::get_uv_energy_soln() {
     skipcond_[cnt - 1] = check_mol_configuration() ? 1 : 0;
     if (skipcond_[cnt - 1]) continue;
 
-    watch_.to(Stopwatch::real);
-    realcal_prepare();
+    // The coordinates in the cell, for what follows. With PME they
+    // are those made above for all the solute molecules at once and
+    // need not be made again (nothing has changed the coordinates
+    // since); the Fortran source made them again here, once per solute
+    // molecule.
+    if (!pme()) {
+      watch_.to(Stopwatch::real);
+      realcal_prepare();
+    }
 
     real_t uvrecp = 0;
     if (pme()) {

@@ -868,6 +868,42 @@ int main() {
       }
     }
 
+    // Every site into the cell: normalize_periodic takes a few hundred
+    // sites at a time, with every set of instructions the processor
+    // has; the bits of the form site by site, for rectangular and
+    // triclinic cells, numbers of sites around the block of 256, sites
+    // inside, outside and far from the cell, zeros of either sign.
+    {
+      std::mt19937 rng3(1357);
+      std::uniform_real_distribution<double> W(-1, 1);
+      int cases3 = 0, differ3 = 0;
+      const double cells[3][9] = {{26, 0, 0, 0, 29, 0, 0, 0, 31}, {26, 0, 0, 3, 29, 0, -4, 5, 31}, {26, 0, 0, 12, 29, 0, -10, 5, 31}};
+      const int widest3 = static_cast<int>(ermod::host_isa_available());
+      for (int isa = 0; isa <= widest3; ++isa)
+        for (const auto& cm : cells)
+          for (const int ns : {1, 2, 255, 256, 257, 1000}) {
+            ermod::host_isa_set(isa);
+            R cell[9];
+            for (int q = 0; q < 9; ++q) cell[q] = R(cm[q]);
+            std::vector<R> pos(3 * std::size_t(ns)), got(pos.size()), want(pos.size());
+            for (auto& v : pos) v = R(15 + 150 * W(rng3));
+            const R special[] = {R(0), R(-0.0), R(26), R(-26), R(52), R(1e-30), R(-1e-30), R(3e6), R(-3e6), R(25.999998), R(29), R(31)};
+            for (std::size_t q = 0; q < pos.size() && q < sizeof(special) / sizeof(special[0]); ++q) pos[(q * 5) % pos.size()] = special[q];
+            ermod::NormalCell nc3;
+            ermod::normalize_periodic(cell, ns, pos.data(), R(12), R(12), nc3, got.data());
+            // an upper triangular cell: the coordinates start as they are
+            want = pos;
+            ermod::wrap_sites_by_site(nc3, ns, want.data());
+            ++cases3;
+            if (std::memcmp(got.data(), want.data(), sizeof(R) * got.size()) != 0) ++differ3;
+          }
+      ermod::host_isa_set(-1);
+      char what3[160];
+      std::snprintf(what3, sizeof(what3), "sites into the cell, many at a time up to %s: the bits of site by site in %d cases (differ in %d)",
+                    ermod::host_isa_name(ermod::host_isa_available()), cases3, differ3);
+      expect(differ3 == 0, what3);
+    }
+
     // The intramolecular Ewald correction is summed row by row of
     // the pairs: to the last bit the sum pair by pair, with the
     // program's own error function and with that of the C library

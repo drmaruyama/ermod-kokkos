@@ -40,18 +40,6 @@ real_t ipow(real_t x, int n) {
   return y;
 }
 
-// std::floor as a call the compiler is sure to take into a loop
-// compiled for other instructions (host_isa.hpp)
-ERMOD_ALWAYS_INLINE real_t floor_of(const real_t v) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(ERMOD_DOUBLE_PRECISION)
-  return __builtin_floorf(v);
-#elif defined(__GNUC__) || defined(__clang__)
-  return __builtin_floor(v);
-#else
-  return std::floor(v);
-#endif
-}
-
 // wave-vector index folded into -n/2 .. n/2
 real_t folded(const int rc, const int n) {
   return (rc <= n / 2) ? static_cast<real_t>(rc) : static_cast<real_t>(rc - n);

@@ -102,26 +102,6 @@ bool solute_grids_together() {
   return ermod::many_thread_paths();
 }
 
-// Host copies of the arrays that the host fills and the device reads,
-// again for every configuration of the trajectory (Green's function,
-// the spline tables of the solvent). Where the device works in the
-// memory of the host this is the array itself, as a mirror view.
-// Elsewhere it is an array in the memory the device reads fastest
-// (page-locked on a GPU): 1.8 MB of spline tables went to an NVIDIA
-// GPU in 0.09 ms from there and in 0.15 ms from ordinary memory.
-inline constexpr bool device_in_host_memory =
-    Kokkos::SpaceAccessibility<Kokkos::DefaultHostExecutionSpace, ermod::MemSpace>::accessible;
-template <class DataType>
-using HostCopy = std::conditional_t<device_in_host_memory, HostMirror<DataType>,
-                                    Kokkos::View<DataType, Kokkos::LayoutLeft, Kokkos::SharedHostPinnedSpace>>;
-template <class View>
-HostCopy<typename View::data_type> host_copy_of(const std::string& label, const View& device) {
-  if constexpr (device_in_host_memory)
-    return Kokkos::create_mirror_view(device);
-  else
-    return HostCopy<typename View::data_type>(label, device.layout());
-}
-
 class Reciprocal {
  public:
   // order : spline order;  ms : grid size;  nslot : number of solute
@@ -147,14 +127,14 @@ class Reciprocal {
 
     splslv_ = ermod::DeviceView<real_t***>("ermod::recp::splslv", order, 3, ptrnk);
     grdslv_ = ermod::DeviceView<int**>("ermod::recp::grdslv", 3, ptrnk);
-    splslv_h_ = host_copy_of("ermod::recp::splslv_host", splslv_);
-    grdslv_h_ = host_copy_of("ermod::recp::grdslv_host", grdslv_);
+    splslv_h_ = ermod::host_copy_of("ermod::recp::splslv_host", splslv_);
+    grdslv_h_ = ermod::host_copy_of("ermod::recp::grdslv_host", grdslv_);
 
     cnvslt_ = ermod::DeviceView<real_t****>(
         Kokkos::view_alloc(std::string("ermod::recp::cnvslt"), Kokkos::WithoutInitializing), ms1,
         ms2, ms3, nslot);
     engfac_ = ermod::DeviceView<real_t***>("ermod::recp::engfac", cc, ms2, ms3);
-    engfac_h_ = host_copy_of("ermod::recp::engfac_host", engfac_);
+    engfac_h_ = ermod::host_copy_of("ermod::recp::engfac_host", engfac_);
     rcpslt_ = ermod::DeviceView<complex_t***>(
         Kokkos::view_alloc(std::string("ermod::recp::rcpslt"), Kokkos::WithoutInitializing), cc,
         ms2, ms3);
@@ -358,9 +338,9 @@ class Reciprocal {
   ermod::DeviceView<real_t***> engfac_;     // (ms1/2+1, ms2, ms3) Green's function
   ermod::DeviceView<complex_t***> rcpslt_;  // (ms1/2+1, ms2, ms3) work grid in reciprocal space
   HostMirror<int*> slvtag_h_;
-  HostCopy<real_t***> splslv_h_;
-  HostCopy<int**> grdslv_h_;
-  HostCopy<real_t***> engfac_h_;
+  ermod::HostCopy<real_t***> splslv_h_;
+  ermod::HostCopy<int**> grdslv_h_;
+  ermod::HostCopy<real_t***> engfac_h_;
 
   // host-only data
   std::vector<real_t> splfc_[3];     // spline factors of the Green's function, per axis

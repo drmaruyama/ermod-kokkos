@@ -68,6 +68,13 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     weights, and with them the distributions, follow it in their last
     digits. With ERMOD_LIBM_ERF the function of the C library is used
     and the values are those of before.
+    * Real space, per configuration of the trajectory: the coordinates
+    of all sites are brought into the cell a few hundred sites at a
+    time (also compiled for AVX2 and AVX-512, see the next point), and
+    on a GPU they go to the device from page-locked memory. In a
+    solution system with PME they are no longer made a second time for
+    every solute molecule; a warning about the cell ("cell", "cel2") is
+    then printed once per configuration. Same results.
     * Host side: the spline weights of many sites and the self-energy
     of the solute are compiled for AVX2 and AVX-512 as well as for the
     instructions every x86-64 processor has, in the same build, and the
