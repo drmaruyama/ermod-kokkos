@@ -313,6 +313,61 @@ mpirun -np 8 erdst         # eight processes
   variable `ERMOD_PLUGINS`, which names the directory of the plugins
   (`vmdplugins/libexec`).
 
+`parameters_er.example` at the top of this repository is an example of
+the file `parameters_er`. The scripts in `tools/` write the other input
+files.
+
+The free energy is then calculated with pyslvfe, in the directory that
+holds the two directories of the `erdst` runs, `soln/` and `refs/`, and
+the file `parameters_fe`; `parameters_fe.example` is an example of
+that file.
+
+### The energy mesh
+
+The group `&hist` of `parameters_er` sets the bins of the energy
+coordinate. Their number decides the size of the correlation matrix
+(the square of it, per pair of solvent species) and with it a part of
+the time of `erdst` and most of the time of the free-energy
+calculation; pyslvfe can merge neighbouring bins afterwards (`pickgr`,
+3 by default).
+
+The `&hist` of `parameters_er.example` has bins four to five times as
+wide as that of the example of ERmod, and is meant to be used without
+merging (`pickgr = 1` in `parameters_fe`): 639 bins for a solvent
+species instead of 2596, at the resolution the mesh of ERmod has when
+its bins are merged by three. It was chosen after tests on the
+FreeSolv set of small neutral molecules.
+
+For a protein the following was tried on one system (a solute of 272
+sites in water; the example under "Performance"):
+
+```
+&hist
+      eclbin = 2.0e-1, ecfbin = 5.0e-2, ec0bin = 2.0e-3, finfac = 5.0,
+      ecdmin = -50.0,  ecfmns = -1.0,   ecdcen = 0.0,    eccore = 30.0,
+      ecdmax = 1.0e6,  pecore = 200
+/
+```
+
+It gives 885 bins for a solvent species, against 2460 with the values
+ERmod recommends for proteins. With `pickgr = 1` the free energy was
+-243.97 kcal/mol; a mesh with bins half as wide around zero and a
+finer logarithmic part (1735 bins) gave -244.00, both with a
+statistical error of 1.2, and merging the bins by two moved it by
+0.02. Merging by three moved it by 0.17, so that this mesh should not
+be made coarser.
+
+- With `pickgr = 1`, let pyslvfe judge the mesh from the bins merged
+  by two only (`numprm = 2` with `infchk = "not"`). With its default
+  of up to five it compares with bins wider than the thermal energy,
+  and warns of a mesh error that is not one of the mesh in use.
+- `ecdmin` must lie below every energy that occurs: `erdst` stops with
+  a message when one is below the mesh. For a solute with a net charge
+  q that includes its self-energy in the periodic cell, about
+  -470 q^2 / L kcal/mol for a cubic cell of edge L in Angstrom: -8 for
+  q = 1 and L = 60, -71 for q = 3. The energy of an ion with a solvent
+  molecule can lie below -20 as well.
+
 ### Environment variables
 
 All are optional. "Set" means set to anything but `0`.
@@ -341,9 +396,9 @@ in the last digits of the results:
 - with `ERMOD_FAST_ERF`, in single precision throughout: the nearest
   number for three arguments in four and the one next to it for the
   others. This is a quarter of the work. On the example under
-  "Performance" the real-space part took 34 s instead of 40 s, and the
-  solvation free energy changed by 0.005 kcal/mol, with a statistical
-  error of 4 kcal/mol;
+  "Performance" (on a CPU) the real-space part took 34 s instead of
+  40 s, and the solvation free energy changed by 0.005 kcal/mol, with
+  a statistical error of 4 kcal/mol;
 - with `ERMOD_LIBM_ERF`, with the function of the C library, pair by
   pair, as the Fortran program does it: off by one step for about two
   arguments in a hundred, and the slowest of the three.
@@ -372,7 +427,7 @@ made without it.
     mpirun -np 4 erdst
 
 The change it makes was measured on one system only (the example under
-"Performance"). If in doubt for a system of your own, check it before
+"Performance", on a CPU). If in doubt for a system of your own, check it before
 relying on it: run the same input once with the variable and once
 without, each for the solution and for the reference solvent, work
 out the free energy of both with pyslvfe, and compare. The two values
@@ -380,15 +435,6 @@ should differ by far less than the statistical error that pyslvfe
 prints; if they do, use the variable for the rest of the runs. A part
 of the trajectory is enough for this check, as both runs read the same
 frames.
-
-`parameters_er.example` at the top of this repository is an example of
-the file `parameters_er`. The scripts in `tools/` write the other input
-files.
-
-The free energy is then calculated with pyslvfe, in the directory that
-holds the two directories of the `erdst` runs, `soln/` and `refs/`, and
-the file `parameters_fe`; `parameters_fe.example` is an example of
-that file.
 
 ### The list of sites on a GPU
 
@@ -415,10 +461,11 @@ what a GPU does fastest.
 
   | Solute, in water | Run | Real-space part, without / with | Memory of the lists, without / with |
   |---|---|---|---|
-  | 272 sites (Trp-cage), 10000 molecules | reference solvent, 200 insertions a frame | 0.35 s / 0.26 s | 12 MB / 0.3 GB |
-  | the same | solution | 0.07 s / 0.06 s | |
-  | 12 sites (benzene), 3000 molecules | reference solvent | 0.005 s / 0.005 s | |
+  | 272 sites (Trp-cage), 10000 molecules | reference solvent, 10000 frames of 200 insertions | 33 s / 24.5 s | 12 MB / 0.3 GB |
+  | 12 sites (benzene), 3000 molecules | reference solvent, 100 frames | 0.005 s / 0.005 s | |
 
+  In the first line the energies themselves take 6.7 s with the list
+  instead of 28.8 s, and making the list and adding up over it 13.5 s.
   So it is worth setting for a large solute in the reference solvent
   when the device has the memory to spare, and makes no difference
   for a small one.
@@ -426,18 +473,20 @@ what a GPU does fastest.
   solute molecule, the program takes a third way by itself, whatever
   the variable says: one thread for every site of the solute in a
   listed pair. It does so up to 4 million of these (listed pairs times
-  sites of the solute), which takes 16 MB at most. Same results.
+  sites of the solute), which takes 16 MB at most. Same results. In
+  a solution run the variable therefore makes no difference.
 - On a CPU (Kokkos Serial) the variable has no effect.
 
 ### Reading ahead
 
 Reading a configuration from the trajectory and unpacking it is work
-of the host alone: 0.8 ms for the 30000 atoms of a frame of an XTC
-file, a third of a solution run on a GPU when it is done between the
-steps of the calculation. On a GPU a second thread of the first
-process therefore reads the configurations ahead, at most two for every
-process, while the calculation goes on with those read before. The
-results are the same.
+of the host alone, 0.8 ms for the 30000 atoms of a frame of an XTC
+file, during which a GPU would wait. On a GPU a second thread of the
+first process therefore reads the configurations ahead, at most two
+for every process, while the calculation goes on with those read
+before. The results are the same. For the 10000 configurations of the
+example under "Performance" it took a solution run from 19.3 s to
+11.8 s, and the reference solvent from 108 s to 100 s.
 
 On a CPU, where every core has a process of its own to run, it is off.
 `ERMOD_READ_AHEAD=1` and `ERMOD_READ_AHEAD=0` ask for it or against
@@ -446,6 +495,43 @@ the calculation waited for a configuration, and a line under the table
 gives the time the second thread took.
 
 ## Performance
+
+### On a GPU
+
+A solute of 272 sites (Trp-cage) in 10000 water molecules, 10000
+configurations each of the solution and of the reference solvent,
+PME on a grid of 42 x 42 x 42, the energy mesh for a protein of "The
+energy mesh" above (885 bins), single precision, one process on one
+NVIDIA GPU:
+
+| Run | Wall-clock time |
+|---|---|
+| solution | 11.8 s |
+| reference solvent, 200 insertions a configuration, with `ERMOD_SITE_LIST` | 100 s |
+
+- Of the 11.8 s, 3.4 s go into what is made once per configuration
+  for reciprocal space (Green's function for the cell of the
+  configuration and the spline weights of the solvent, both on the
+  host), 2.0 s into the potential grid of the solute, 1.9 s into the
+  real-space part, 1.9 s into the self-energy of the solute (host),
+  0.8 s into the histograms and 0.6 s into the start of Kokkos and
+  CUDA, which is the same for a run of any length.
+- Of the 100 s, 24 s are the real-space part (33 s without
+  `ERMOD_SITE_LIST`; see "The list of sites on a GPU"), 20 s the
+  reciprocal-space energies, 19 s the potential grids of the solute,
+  18 s the histograms, 6 s the correlation matrix and 5 s the transfer
+  of the energies to the host.
+- The configurations are read ahead by a second thread (see "Reading
+  ahead"); read between the steps of the calculation they add 7.5 s
+  to either run.
+- The parts of the calculation that run on the host are compiled for
+  AVX2 and AVX-512 as well and use what the processor has, whatever
+  the program was built for; the first line of the output names it
+  (`host loops: AVX-512`).
+
+`ERMOD_TIMING` prints such a table for any run.
+
+### On a CPU
 
 On a CPU most of the time goes into loops that the compiler turns into
 vector instructions, and three pieces are written for those
@@ -462,16 +548,13 @@ Kokkos is built:
   run, with the loops left to the compiler and the three hand-written
   pieces in their plain form; this has not been tried.
 
-As an example, a solute of 272 sites (Trp-cage) in 10000 water
-molecules, reference solvent with 100 frames of 200 insertions each,
-grid 42 x 42 x 42, single precision, on a Sapphire Rapids processor
-(GCC 11, `Kokkos_ARCH_NATIVE`):
+The same system, reference solvent with 100 frames of 200 insertions
+each, on a Sapphire Rapids processor (GCC 11, `Kokkos_ARCH_NATIVE`):
 
 | | Wall-clock time |
 |---|---|
 | one process, with `ERMOD_FAST_ERF` | 54 s |
 | four processes (MPI), with `ERMOD_FAST_ERF` | 15 s |
-| one NVIDIA GPU, one process | 2.3 s |
 | for comparison: ERmod 1.0.5 (Intel compiler, MKL), one process | 185 s |
 
 Of the 54 s, 34 s are the real-space part, 10 s the potential grids of
@@ -482,14 +565,10 @@ Without `ERMOD_FAST_ERF` the real-space part takes 40 s instead of
 34 s. See "When to use `ERMOD_FAST_ERF`" above for what the variable
 changes and how to check it.
 
-Of the 2.3 s on the GPU, 0.6 s are the start of Kokkos and CUDA, the
-same for a run of any length, and 0.2 s the writing of the correlation
-matrix (five blocks of 24 MB each), which is a matter of the file
-system. What is left is spread evenly: the real-space part 0.35 s
-(0.26 s with `ERMOD_SITE_LIST`; see "The list of sites on a GPU"
-above), the histograms 0.24 s, the correlation matrix 0.22 s, the
-potential grids of the solute and the reciprocal-space energies 0.20 s
-each.
+These times on a CPU were measured with an energy mesh of 1735 bins
+and before the last changes to the host side (the self-energy of the
+solute, Green's function, the coordinates of a configuration); they
+have not been repeated since.
 
 ## Reproducibility
 
