@@ -533,10 +533,10 @@ int main() {
     expect(differ == 0, what);
   }
   {
-    // Green's function of smooth PME a row at a time (a trial,
-    // ERMOD_SOLVENT_TRIAL): the bits of pme_greens_function, for even
-    // and odd orders and sizes, a rectangular and a triclinic cell, and
-    // a grid fine enough for values that underflow.
+    // Green's function of smooth PME is made a row at a time: the
+    // bits of the form point by point, for even and odd orders and
+    // sizes, a rectangular and a triclinic cell, and a grid fine
+    // enough for values that underflow.
     int cases = 0, differ = 0;
     const int sizes[5][3] = {{12, 10, 16}, {42, 42, 42}, {15, 14, 9}, {64, 50, 48}, {96, 20, 18}};
     for (const auto& msz : sizes)
@@ -558,13 +558,13 @@ int main() {
           ermod::spline_axis_factor(sp, ms[1], f2.data());
           ermod::spline_axis_factor(sp, ms[2], f3.data());
           const R vol = R(l[0] * l[1] * l[2]), kappa = R(0.31);
-          ermod::pme_greens_function(order, ms, invcl, vol, kappa, f1.data(), f2.data(), f3.data(), a.data());
-          ermod::pme_greens_function_rows(order, ms, invcl, vol, kappa, f1.data(), f2.data(), f3.data(), b.data());
+          ermod::pme_greens_function_by_points(order, ms, invcl, vol, kappa, f1.data(), f2.data(), f3.data(), a.data());
+          ermod::pme_greens_function(order, ms, invcl, vol, kappa, f1.data(), f2.data(), f3.data(), b.data());
           ++cases;
           if (std::memcmp(a.data(), b.data(), n * sizeof(R)) != 0) ++differ;
         }
     char what[160];
-    std::snprintf(what, sizeof(what), "Green's function a row at a time: the bits of the other in %d cases (differ in %d)",
+    std::snprintf(what, sizeof(what), "Green's function a row at a time: the bits of point by point in %d cases (differ in %d)",
                   cases, differ);
     expect(differ == 0, what);
   }

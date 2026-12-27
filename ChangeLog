@@ -68,6 +68,13 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     weights, and with them the distributions, follow it in their last
     digits. With ERMOD_LIBM_ERF the function of the C library is used
     and the values are those of before.
+    * Reciprocal space, per configuration of the trajectory: Green's
+    function of smooth PME (made anew whenever the cell differs, so for
+    every configuration at constant pressure) is worked out a row of
+    the grid at a time, 2.3 times faster; and on a GPU the host copies
+    of Green's function and of the spline tables of the solvent are in
+    page-locked memory, from which they reach the device 1.7 times
+    faster. Same results.
     * Reciprocal space: the energies with the solvent molecules are
     worked out for 32 solute configurations (insertions) side by side,
     with the sums kept in vector registers, and the solvent molecules
