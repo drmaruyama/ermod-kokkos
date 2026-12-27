@@ -16,7 +16,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <vector>
+
+#include "erf_single.hpp"
 
 namespace ermod {
 
@@ -213,8 +217,36 @@ PairParams make_pair_params(const int boxshp, const real_t elecut, const real_t 
   return p;
 }
 
-real_t real_self_energy(const NormalCell& nc, const real_t screen, const int nsite,
-                        const real_t* charge, const real_t* pos) {
+namespace {
+
+// The vector between two sites to its image in the box of the cell
+// lengths, and the length of that.
+inline real_t image_distance(const NormalCell& nc, const real_t* half_cell, real_t x1, real_t x2, real_t x3) {
+  if (nc.is_cuboid) {
+    x1 = half_cell[0] - std::abs(half_cell[0] - std::abs(x1));
+    x2 = half_cell[1] - std::abs(half_cell[1] - std::abs(x2));
+    x3 = half_cell[2] - std::abs(half_cell[2] - std::abs(x3));
+  } else {
+    // the cell is upper triangular: one cell vector at a time,
+    // last one first
+    real_t xst[3] = {x1, x2, x3};
+    for (int c = 3; c >= 1; --c) {
+      const real_t n = std::round(xst[c - 1] * nc.invcell[c - 1]);
+      for (int a = 1; a <= 3; ++a) xst[a - 1] = xst[a - 1] - at(nc.cell, a, c) * n;
+    }
+    x1 = xst[0];
+    x2 = xst[1];
+    x3 = xst[2];
+  }
+  const real_t dis2 = (x1 * x1 + x2 * x2) + x3 * x3;
+  return std::sqrt(dis2);
+}
+
+// Pair by pair, as the Fortran source did it; own_erf: with
+// ermod::erf_single in place of the error function of the C library
+// (single precision only; for the tests).
+real_t self_energy_by_pairs(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
+                            const real_t* pos, const bool own_erf) {
   real_t half_cell[3];
   for (int i = 0; i < 3; ++i) half_cell[i] = static_cast<real_t>(0.5) * nc.cell_len[i];
   const real_t sqrt_pi = std::sqrt(PI);
@@ -225,25 +257,142 @@ real_t real_self_energy(const NormalCell& nc, const real_t screen, const int nsi
     pairep = pairep + (-(charge[is] * charge[is] * screen / sqrt_pi));
 
     for (int js = is + 1; js < nsite; ++js) {
-      real_t xst[3];
-      for (int a = 0; a < 3; ++a) xst[a] = pos[3 * is + a] - pos[3 * js + a];
-      if (nc.is_cuboid) {
-        for (int a = 0; a < 3; ++a) xst[a] = half_cell[a] - std::abs(half_cell[a] - std::abs(xst[a]));
-      } else {
-        // the cell is upper triangular: one cell vector at a time,
-        // last one first
-        for (int c = 3; c >= 1; --c) {
-          const real_t n = std::round(xst[c - 1] * nc.invcell[c - 1]);
-          for (int a = 1; a <= 3; ++a) xst[a - 1] = xst[a - 1] - at(nc.cell, a, c) * n;
-        }
-      }
-      const real_t dis2 = (xst[0] * xst[0] + xst[1] * xst[1]) + xst[2] * xst[2];
-      const real_t rst = std::sqrt(dis2);
+      const real_t rst = image_distance(nc, half_cell, pos[3 * is] - pos[3 * js], pos[3 * is + 1] - pos[3 * js + 1],
+                                        pos[3 * is + 2] - pos[3 * js + 2]);
       // two different sites
-      pairep = pairep + (-(charge[is] * charge[js] * std::erf(screen * rst) / rst));
+#ifndef ERMOD_DOUBLE_PRECISION
+      const real_t erfval = own_erf ? erf_single(screen * rst) : std::erf(screen * rst);
+#else
+      (void)own_erf;
+      const real_t erfval = std::erf(screen * rst);
+#endif
+      pairep = pairep + (-(charge[is] * charge[js] * erfval / rst));
     }
   }
   return pairep;
+}
+
+#ifndef ERMOD_DOUBLE_PRECISION
+// out[j] = ermod::erf_single(arg[j]), bit for bit: the polynomial of
+// the interval of each argument alone (erf_single(x) works all four
+// out and picks one), four arguments side by side, since one
+// evaluation is a chain of 12 steps that each wait for the one before.
+// The polynomial of the first interval has one coefficient less; with
+// 0 in its place its first step, 0 * t + coef[0][11], gives
+// coef[0][11] exactly.
+void erf_single_each(const int n, const float* arg, float* out) {
+  using erf_single_detail::coef;
+  static const struct ByDegree {
+    double c[13][4];
+    ByDegree() {
+      for (int d = 0; d < 13; ++d)
+        for (int k = 0; k < 4; ++k) c[d][k] = (k == 0 && d == 12) ? 0.0 : coef[k][d];
+    }
+  } table;
+  const int lanes = 4;
+  for (int j = 0; j < n; j += lanes) {
+    double x[lanes], t[lanes], v[lanes];
+    int k[lanes];
+    const int m = (n - j < lanes) ? n - j : lanes;
+    for (int i = 0; i < lanes; ++i) {
+      x[i] = (i < m) ? arg[j + i] : 0.0f;
+      // the number of the interval, 0 .. 3 (3 from 4 on)
+      k[i] = (x[i] >= 1.0) + (x[i] >= 2.0) + (x[i] >= 3.0);
+      // the variable of the polynomial, in -1 .. 1 on the interval
+      const double t_first = 2.0 * (x[i] * x[i]) - 1.0;
+      const double t_other = 2.0 * (x[i] - static_cast<double>(k[i])) - 1.0;
+      t[i] = (k[i] == 0) ? t_first : t_other;
+      v[i] = table.c[12][k[i]];
+    }
+    for (int d = 11; d >= 0; --d) {
+      v[0] = v[0] * t[0] + table.c[d][k[0]];
+      v[1] = v[1] * t[1] + table.c[d][k[1]];
+      v[2] = v[2] * t[2] + table.c[d][k[2]];
+      v[3] = v[3] * t[3] + table.c[d][k[3]];
+    }
+    for (int i = 0; i < m; ++i) {
+      double r = (k[i] == 0) ? v[i] * x[i] : v[i];
+      r = !(x[i] >= 4.0) ? r : 1.0;  // 1 from 4 on; "not a number" stays one
+      out[j + i] = static_cast<float>(r);
+    }
+  }
+}
+#endif
+
+// The same sum, row by row of the pairs: the distances of a site to
+// all the sites after it, the error function of all of them, the
+// terms, and the terms added in the order of the pairs. Every term
+// and the order of the sum are those of self_energy_by_pairs, so that
+// with the error function of the C library (own_erf false) the value
+// is the same to the last bit.
+real_t self_energy_by_rows(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
+                           const real_t* pos, const bool own_erf) {
+  real_t half_cell[3];
+  for (int i = 0; i < 3; ++i) half_cell[i] = static_cast<real_t>(0.5) * nc.cell_len[i];
+  const real_t sqrt_pi = std::sqrt(PI);
+
+  static std::vector<real_t> work;
+  work.resize(static_cast<std::size_t>(3) * static_cast<std::size_t>(nsite > 0 ? nsite : 1));
+  real_t* const rst = work.data();
+  real_t* const arg = rst + nsite;
+  real_t* const term = arg + nsite;
+
+  real_t pairep = 0;
+  for (int is = 0; is < nsite; ++is) {
+    // the site with itself
+    pairep = pairep + (-(charge[is] * charge[is] * screen / sqrt_pi));
+
+    const int n = nsite - is - 1;
+    const real_t* const pj = pos + 3 * (is + 1);
+    const real_t x0 = pos[3 * is], y0 = pos[3 * is + 1], z0 = pos[3 * is + 2];
+    for (int j = 0; j < n; ++j) {
+      rst[j] = image_distance(nc, half_cell, x0 - pj[3 * j], y0 - pj[3 * j + 1], z0 - pj[3 * j + 2]);
+      arg[j] = screen * rst[j];
+    }
+#ifndef ERMOD_DOUBLE_PRECISION
+    if (own_erf) {
+      erf_single_each(n, arg, term);
+    } else
+#endif
+    {
+      (void)own_erf;
+      for (int j = 0; j < n; ++j) term[j] = std::erf(arg[j]);
+    }
+    const real_t qi = charge[is];
+    const real_t* const qj = charge + is + 1;
+    for (int j = 0; j < n; ++j) term[j] = -(qi * qj[j] * term[j] / rst[j]);
+    for (int j = 0; j < n; ++j) pairep = pairep + term[j];
+  }
+  return pairep;
+}
+
+// Which form real_self_energy takes. A trial: environment variable
+// ERMOD_SELF_TRIAL
+//   0  pair by pair, error function of the C library (as before; the
+//      default)
+//   1  row by row, error function of the C library: the same value
+//   2  row by row, ermod::erf_single (single precision only): differs
+//      from the C library by one step for about two arguments in a
+//      hundred, so that the sum can differ in its last bit
+//   3  pair by pair, ermod::erf_single: the value of 2, for the tests
+int self_form_setting = -1;
+int self_form() {
+  if (self_form_setting < 0) {
+    const char* e = std::getenv("ERMOD_SELF_TRIAL");
+    self_form_setting = (e != nullptr && e[0] >= '0' && e[0] <= '3' && e[1] == '\0') ? e[0] - '0' : 0;
+  }
+  return self_form_setting;
+}
+
+}  // namespace
+
+void real_self_energy_set_form(const int form) { self_form_setting = (form >= 0 && form <= 3) ? form : 0; }
+
+real_t real_self_energy(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
+                        const real_t* pos) {
+  const int form = self_form();
+  if (form == 0 || form == 3) return self_energy_by_pairs(nc, screen, nsite, charge, pos, form == 3);
+  return self_energy_by_rows(nc, screen, nsite, charge, pos, form == 2);
 }
 
 }  // namespace ermod

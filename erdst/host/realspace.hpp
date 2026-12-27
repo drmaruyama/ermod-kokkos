@@ -71,6 +71,10 @@ PairParams make_pair_params(int boxshp, real_t elecut, real_t lwljcut, real_t up
 real_t real_self_energy(const NormalCell& nc, real_t screen, int nsite, const real_t* charge,
                         const real_t* pos);
 
+// A trial (environment variable ERMOD_SELF_TRIAL, see realspace.cpp):
+// the form real_self_energy takes, 0 .. 3. For the tests.
+void real_self_energy_set_form(int form);
+
 }  // namespace ermod
 
 #endif  // ERMOD_HOST_REALSPACE_HPP

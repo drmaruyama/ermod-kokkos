@@ -824,6 +824,54 @@ int main() {
       }
     }
 
+    // The forms of the intramolecular Ewald correction (a trial,
+    // ERMOD_SELF_TRIAL): row by row with the error function of the C
+    // library is the sum pair by pair to the last bit; with
+    // ermod::erf_single it is, to the last bit, the sum pair by pair
+    // with that function, and close to the other.
+    {
+      std::mt19937 rng2(97531);
+      std::uniform_real_distribution<double> V(-1, 1);
+      long same = 0, own_same = 0, total = 0;
+      double worst = 0;
+      const double cells[2][9] = {{26, 0, 0, 0, 29, 0, 0, 0, 31}, {26, 0, 0, 3, 29, 0, -4, 5, 31}};
+      for (int shape = 0; shape < 2; ++shape)
+        for (int trial = 0; trial < 40; ++trial) {
+          const int ns = (trial == 0) ? 1 : (trial == 1) ? 2 : 3 + trial * 7;  // up to 276 sites
+          const double kappa = 0.2 + 0.2 * (trial % 3);
+          R cell[9];
+          for (int q = 0; q < 9; ++q) cell[q] = R(cells[shape][q]);
+          std::vector<R> q(ns), mol(3 * ns), molout(3 * ns);
+          // a compact molecule, some of it across the edge of the cell
+          const double centre[3] = {13 + 20 * V(rng2), 14 + 20 * V(rng2), 15 + 20 * V(rng2)};
+          for (int i = 0; i < ns; ++i) {
+            q[i] = R(0.6 * V(rng2));
+            for (int d = 0; d < 3; ++d) mol[3 * i + d] = R(centre[d] + 9.0 * V(rng2));
+          }
+          ermod::NormalCell nc2;
+          ermod::normalize_periodic(cell, ns, mol.data(), R(12), R(12), nc2, molout.data());
+          ermod::real_self_energy_set_form(0);
+          const R by_pairs = ermod::real_self_energy(nc2, R(kappa), ns, q.data(), molout.data());
+          ermod::real_self_energy_set_form(1);
+          const R by_rows = ermod::real_self_energy(nc2, R(kappa), ns, q.data(), molout.data());
+          ermod::real_self_energy_set_form(2);
+          const R own = ermod::real_self_energy(nc2, R(kappa), ns, q.data(), molout.data());
+          ++total;
+          if (std::memcmp(&by_pairs, &by_rows, sizeof(R)) == 0) ++same;
+          worst = std::max(worst, std::fabs(double(own) - double(by_pairs)) / std::max(1.0, std::fabs(double(by_pairs))));
+          ermod::real_self_energy_set_form(3);
+          const R own_by_pairs = ermod::real_self_energy(nc2, R(kappa), ns, q.data(), molout.data());
+          ermod::real_self_energy_set_form(0);
+          if (std::memcmp(&own_by_pairs, &own, sizeof(R)) == 0) ++own_same;
+        }
+      char what[160];
+      std::snprintf(what, sizeof(what),
+                    "intramolecular Ewald correction, forms: row by row the same bits in %ld of %ld, own error function "
+                    "as pair by pair in %ld, off by at most %.1e",
+                    same, total, own_same, worst);
+      expect(same == total && own_same == total && worst < (dbl ? 1e-13 : 2e-6), what);
+    }
+
     // a cutoff longer than half of a cell edge is reported
     ermod::NormalCell nc;
     {
