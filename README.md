@@ -358,9 +358,12 @@ statistical error of 1.2, and merging the bins by two moved it by
 be made coarser.
 
 - With `pickgr = 1`, let pyslvfe judge the mesh from the bins merged
-  by two only (`numprm = 2` with `infchk = "not"`). With its default
-  of up to five it compares with bins wider than the thermal energy,
-  and warns of a mesh error that is not one of the mesh in use.
+  by two only: `numprm = 2`. With its default of up to five it
+  compares with bins wider than the thermal energy, and warns of a
+  mesh error that is not one of the mesh in use. (This is for
+  `infchk = "not"`, the default of pyslvfe and of `slvfe`. With
+  `infchk = "yes"` the first four results are for the bins as they
+  are, and the bins merged by two are the fifth: `numprm = 5`.)
 - `ecdmin` must lie below every energy that occurs: `erdst` stops with
   a message when one is below the mesh. For a solute with a net charge
   q that includes its self-energy in the periodic cell, about
