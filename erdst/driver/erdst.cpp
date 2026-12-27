@@ -347,6 +347,24 @@ class Erdst {
     const char* env = std::getenv("ERMOD_ACC_TIMING");
     return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
   }();
+  // The same for "averages and output", with ERMOD_OUT_TIMING.
+  bool out_timing_ = [] {
+    const char* env = std::getenv("ERMOD_OUT_TIMING");
+    return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+  }();
+  enum OutStep { out_progress, out_reduce, out_divide, out_averages, out_text, out_corr_to_host, out_corr_write, out_nstep };
+  double out_seconds_[out_nstep] = {0, 0, 0, 0, 0, 0, 0};
+  double out_clock_ = 0;
+  long out_blocks_ = 0;
+  void out_start() {
+    if (out_timing_) out_clock_ = acc_now();
+  }
+  void out_lap(const OutStep step) {
+    if (!out_timing_) return;
+    const double now = acc_now();
+    out_seconds_[step] += now - out_clock_;
+    out_clock_ = now;
+  }
   enum AccStep { acc_bins, acc_bins_to_host, acc_molecules, acc_configurations, acc_nstep };
   double acc_seconds_[acc_nstep] = {0, 0, 0, 0};
   double acc_open_ = 0, acc_configurations_ = 0;  // slots left to the host, of how many configurations
@@ -547,6 +565,8 @@ void Erdst::engclear() {
 // engproc::engstore
 void Erdst::engstore(const int stnum) {
   const bool several = (par::size() > 1);
+  out_start();
+  ++out_blocks_;
 
   // one offset of the self-energy for all processes
   if (p_.wgtslf == YES && several) {
@@ -580,12 +600,15 @@ void Erdst::engstore(const int stnum) {
     par::reduce(maxuv_.data(), m_.numslv + 1, par::Op::max, 0);
   }
 
+  out_lap(out_reduce);
   if (myrank_ != 0) return;
   // data to be stored; only process 0 matters
 
   if (p_.corrcal == YES) ermod_ecorr_divide(m_.ermax, totals_.engnorm, dev(ecorr_));
+  out_lap(out_divide);
   normalize_block(p_, m_, division, edens_.data(), eself_.data(), slnuv_.data(), aveuv_.data(), avediv_.data(),
                   totals_);
+  out_lap(out_averages);
 
   // after the last block: aveuv.tt (solution only), weight_soln or
   // weight_refs, uvrange.tt
@@ -595,14 +618,17 @@ void Erdst::engstore(const int stnum) {
   }
   // engsln.NN or engref.NN
   if (!write_energy_distribution(".", p_, m_, division, edens_.data())) stop("engsln/engref cannot be written");
-  // corsln.NN or corref.NN
-  if (p_.corrcal == YES) {
-    dev_to_host(ecorr_);
-    if (!write_correlation(".", p_, m_, division, ecorr_.data())) stop("corsln/corref cannot be written");
-  }
   // slfeng.NN
   if (p_.selfcal == YES) {
     if (!write_self_distribution(".", p_, m_, division, eself_.data())) stop("slfeng cannot be written");
+  }
+  out_lap(out_text);
+  // corsln.NN or corref.NN
+  if (p_.corrcal == YES) {
+    dev_to_host(ecorr_);
+    out_lap(out_corr_to_host);
+    if (!write_correlation(".", p_, m_, division, ecorr_.data())) stop("corsln/corref cannot be written");
+    out_lap(out_corr_write);
   }
 }
 
@@ -813,6 +839,7 @@ void Erdst::engconst(const int stnum) {
     watch_.to(Stopwatch::correlation);
     correlation_flush();
     watch_.to(Stopwatch::output);
+    out_start();
 
     if (soln()) {
       // flcuv.tt: the energies of every active process, on process 0
@@ -836,6 +863,7 @@ void Erdst::engconst(const int stnum) {
       progress_.write_steps(nactive_, steps_done.data());
     }
     if (myrank_ == 0) progress_.flush();
+    out_lap(out_progress);
   }
 
   par::active_end();
@@ -1281,6 +1309,26 @@ void Erdst::report_times() {
     if (acc_configurations_ > 0)
       std::fprintf(stderr, "   counted on the device; slots whose bin the host found: %.1f a configuration\n",
                    acc_open_ / acc_configurations_);
+  }
+
+  // ERMOD_OUT_TIMING: averages and output of this process, step by step
+  if (myrank_ == 0 && out_timing_) {
+    static const char* const names[out_nstep] = {"progress file, every frame",
+                                                 "sums of the processes",
+                                                 "correlation matrix divided (kernel)",
+                                                 "averages of the block",
+                                                 "text files",
+                                                 "correlation matrix to the host",
+                                                 "correlation matrix written"};
+    double total = 0;
+    for (int i = 0; i < out_nstep; ++i) total += out_seconds_[i];
+    const double megabytes = (p_.corrcal == YES) ? 8.0e-6 * static_cast<double>(m_.ermax) * m_.ermax : 0.0;
+    std::fprintf(stderr, "\nAverages and output (ERMOD_OUT_TIMING): %ld blocks, correlation matrix of %.1f MB each; seconds\n",
+                 out_blocks_, megabytes);
+    for (int i = 0; i < out_nstep; ++i)
+      std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", names[i], out_seconds_[i],
+                   total > 0 ? 100.0 * out_seconds_[i] / total : 0.0);
+    std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
   }
 
   // Process 0 decides whether the table is printed: the environment
