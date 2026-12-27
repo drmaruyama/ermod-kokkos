@@ -26,6 +26,9 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     configuration.
     * The self-energy and Green-function steps of the reciprocal-space
     part no longer work out three grid indices per grid point.
+    * Constant pressure with Ewald-type electrostatics: the net charge
+    of the system, a sum over all the molecules, is worked out once
+    and no longer for every solute configuration.
     * Reciprocal space: the spline weights of the sites (solvent, and
     solute in every insertion) are worked out for many sites at a time,
     in loops the compiler turns into vector instructions, and with the
@@ -74,6 +77,14 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     within reach are listed too, and each listed site gets a thread;
     faster again (3.5 times), for 12 bytes of device memory per listed
     site. The values are the same.
+    * Accumulation, reference solvent: the kernel that finds the bins
+    of the energies also counts the molecules in every bin of every
+    solute configuration, and gives the last bin of a species to a
+    molecule that overlaps with the solute, so that the host fetches
+    one number per bin and configuration and has nothing to count or
+    to look up; the sums of the energies and their range are taken for
+    eight configurations side by side, each in the order of its
+    molecules. Less than half the time, with the same values.
     * Correlation matrix: one thread works on a column and 16 rows
     of the matrix, from a table of the molecules in every occupied bin
     of every solute configuration that is made on the device; the host

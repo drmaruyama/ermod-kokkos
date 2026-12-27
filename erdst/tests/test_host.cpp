@@ -2010,6 +2010,13 @@ int main() {
           a.eself.assign(m.esmax, 0.0);
           return a;
         };
+        const auto same_totals = [](const ermod::Totals& a, const ermod::Totals& b) {
+          return std::memcmp(&a.avslf, &b.avslf, sizeof(double)) == 0 &&
+                 std::memcmp(&a.engnorm, &b.engnorm, sizeof(double)) == 0 &&
+                 std::memcmp(&a.engsmpl, &b.engsmpl, sizeof(double)) == 0 &&
+                 std::memcmp(&a.voffset, &b.voffset, sizeof(double)) == 0 &&
+                 a.voffset_initialized == b.voffset_initialized;
+        };
         Sums one = fresh(), all = fresh(), dev = fresh();
         ermod::MoleculeSums sums, sums_counted;
         const bool usable = ermod::molecule_sums(m, slvmax, tagpt.data(), tagslt, nconf, uv.data(), known, sums);
@@ -2067,14 +2074,14 @@ int main() {
                  std::memcmp(one.maxuv.data(), all.maxuv.data(), one.maxuv.size() * sizeof(R)) == 0 &&
                  std::memcmp(one.edens.data(), all.edens.data(), one.edens.size() * sizeof(double)) == 0 &&
                  std::memcmp(one.eself.data(), all.eself.data(), one.eself.size() * sizeof(double)) == 0 &&
-                 std::memcmp(&one.totals, &all.totals, sizeof(ermod::Totals)) == 0;
+                 same_totals(one.totals, all.totals);
           same = same && one.insdst == dev.insdst &&
                  std::memcmp(one.flceng.data(), dev.flceng.data(), one.flceng.size() * sizeof(R)) == 0 &&
                  std::memcmp(one.minuv.data(), dev.minuv.data(), one.minuv.size() * sizeof(R)) == 0 &&
                  std::memcmp(one.maxuv.data(), dev.maxuv.data(), one.maxuv.size() * sizeof(R)) == 0 &&
                  std::memcmp(one.edens.data(), dev.edens.data(), one.edens.size() * sizeof(double)) == 0 &&
                  std::memcmp(one.eself.data(), dev.eself.data(), one.eself.size() * sizeof(double)) == 0 &&
-                 std::memcmp(&one.totals, &dev.totals, sizeof(ermod::Totals)) == 0;
+                 same_totals(one.totals, dev.totals);
         }
       }
       // a solvent molecule without a solvent species: not for

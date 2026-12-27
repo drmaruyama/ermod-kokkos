@@ -74,16 +74,25 @@ real_t residual_self_energy(const EneParam& p, const Topology& t, const int mol,
   return real_t(0) - epcl;
 }
 
-void volcorrect(const EneParam& p, const Topology& t, const real_t volume, real_t& weight) {
+real_t net_charge_present(const Topology& t) {
+  real_t total_charge = 0;
+  for (int i = 0; i < t.nummol; ++i)
+    if (t.sluvid[i] == PT_SOLVENT || t.sluvid[i] == PT_SOLUTE) total_charge = total_charge + t.mol_charge[i];
+  return total_charge;
+}
+
+void volcorrect(const EneParam& p, const real_t volume, const real_t net_charge, real_t& weight) {
   weight = weight * volume;
   if (ewald_type(p)) {
-    // net charge of the molecules that are physically there
-    real_t total_charge = 0;
-    for (int i = 0; i < t.nummol; ++i)
-      if (t.sluvid[i] == PT_SOLVENT || t.sluvid[i] == PT_SOLUTE) total_charge = total_charge + t.mol_charge[i];
+    const real_t total_charge = net_charge;
     const real_t factor = PI * (total_charge * total_charge) / (p.screen * p.screen) / volume / from_single(2.0f);
     weight = static_cast<real_t>(static_cast<double>(weight) * std::exp(static_cast<double>(factor) / p.temp));
   }
+}
+
+void volcorrect(const EneParam& p, const Topology& t, const real_t volume, real_t& weight) {
+  // net charge of the molecules that are physically there
+  volcorrect(p, volume, ewald_type(p) ? net_charge_present(t) : real_t(0), weight);
 }
 
 AccumulateStatus check_sluvid(const EneParam& p, const Topology& t) {
@@ -405,7 +414,15 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
       return S::unknown_wgtslf;
   }
   real_t total_weight = stat_weight_system * stat_weight_solute;
-  if (p.estype == ES_NPT) volcorrect(p, t, volume, total_weight);
+  if (p.estype == ES_NPT) {
+    // (the net charge is a sum over all the molecules, the same for
+    // every configuration: it is worked out for the first one only)
+    if (totals.net_charge_known == 0) {
+      totals.net_charge = ewald_type(p) ? net_charge_present(t) : real_t(0);
+      totals.net_charge_known = 1;
+    }
+    volcorrect(p, volume, totals.net_charge, total_weight);
+  }
   engnmfc = engnmfc * static_cast<double>(total_weight);
 
   totals.engnorm = totals.engnorm + engnmfc;                           // normalization

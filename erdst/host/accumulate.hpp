@@ -46,6 +46,11 @@ real_t residual_self_energy(const EneParam& p, const Topology& t, int mol, real_
 // Weight of a configuration at constant pressure: the volume and, with
 // Ewald-type electrostatics, the factor for the net charge of the system.
 void volcorrect(const EneParam& p, const Topology& t, real_t volume, real_t& weight);
+// The same in two steps: the net charge of the molecules that are
+// physically there (all but the one to insert), which does not change
+// during a run, and the weight for a given net charge.
+real_t net_charge_present(const Topology& t);
+void volcorrect(const EneParam& p, real_t volume, real_t net_charge, real_t& weight);
 
 // The sums that every configuration adds to.
 struct Totals {
@@ -54,6 +59,11 @@ struct Totals {
   double engsmpl;  // number of configurations
   double voffset;  // offset of the self-energy in that factor
   int voffset_initialized;  // logical
+  // kept from one configuration to the next, since it is the same for
+  // all of them: the net charge of the molecules that are there (see
+  // volcorrect); worked out when first needed
+  real_t net_charge = 0;
+  int net_charge_known = 0;  // logical
 };
 
 // Why a configuration could not be added. where_pti and where_engval
