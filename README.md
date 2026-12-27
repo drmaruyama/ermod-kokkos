@@ -139,6 +139,7 @@ From the top of this repository. For NVIDIA GPUs:
 cmake -S erdst -B build \
   -DCMAKE_C_COMPILER=gcc \
   -DCMAKE_CXX_COMPILER=g++ \
+  -DERMOD_ENABLE_MPI=ON \
   -DCMAKE_PREFIX_PATH="$HOME/opt/kokkos-cuda;$HOME/opt/kokkos-fft-cuda" \
   -DCMAKE_INSTALL_PREFIX=$HOME/opt/ermod-kokkos
 cmake --build build -j
@@ -152,6 +153,7 @@ For CPUs:
 cmake -S erdst -B build-cpu \
   -DCMAKE_C_COMPILER=gcc \
   -DCMAKE_CXX_COMPILER=g++ \
+  -DERMOD_ENABLE_MPI=ON \
   -DCMAKE_PREFIX_PATH="$HOME/opt/kokkos-serial;$HOME/opt/kokkos-fft-serial" \
   -DFFTW_ROOT=/path/to/fftw \
   -DCMAKE_INSTALL_PREFIX=$HOME/opt/ermod-kokkos-cpu
@@ -163,6 +165,13 @@ cmake --install build-cpu
 Use the C++ compiler Kokkos was built with, and a separate build
 directory per machine and per kind of device.
 
+Both are builds with MPI, for several processes on one trajectory: one
+process per GPU, or one per core. `ERMOD_ENABLE_MPI=ON` is the default
+and is written out above only to show it. With
+`-DERMOD_ENABLE_MPI=OFF` the same commands build a program for a
+single process, which needs no MPI library. "Building with MPI" below
+says what a build with MPI needs and how to check it.
+
 Options of the `erdst` build:
 
 | Option | Default | Meaning |
@@ -172,6 +181,59 @@ Options of the `erdst` build:
 
 The program is installed as `bin/erdst`, and the trajectory plugins of
 `vmdplugins/libexec/` next to it, in `libexec/erdst/`.
+
+#### Building with MPI
+
+The same holds for GPUs and for CPUs:
+
+- An MPI library is needed, with its C++ compiler wrapper (`mpicxx`)
+  and its launcher (`mpiexec`), in the environment when `cmake` is
+  run. On a cluster, load the module of the MPI the jobs will run
+  with before configuring; the program must later be started by the
+  launcher of that same MPI.
+- `CMAKE_CXX_COMPILER` stays the compiler Kokkos was built with (`g++`
+  above). The MPI wrapper is not put in its place: CMake looks MPI up
+  by itself and links it to the one part of the program that calls it.
+- Kokkos and Kokkos-FFT are the installations of steps 1 and 2 as they
+  are. Neither is built with MPI, and one installation serves builds
+  of `erdst` with and without it. On CPUs, FFTW is used without its
+  MPI and thread libraries.
+- On GPUs, the MPI library does not have to be built for CUDA
+  ("CUDA-aware"): only memory of the host is handed to MPI.
+
+When `mpicxx` is not in `PATH`, or when several MPI libraries are
+installed, name the wrapper of the one to use by adding
+
+```
+  -DMPI_CXX_COMPILER=/path/to/mpi/bin/mpicxx
+```
+
+to the `cmake` command (a variable of the `FindMPI` module of CMake).
+The configuration reports the MPI it found and, at its end, what is
+being built:
+
+```
+-- Found MPI_CXX: /path/to/mpi/lib/libmpi.so (found version "...")
+-- erdst: MPI ON, double precision OFF, Kokkos 5.3.1 (...)
+```
+
+With `ERMOD_ENABLE_MPI=ON` and no MPI to be found, the configuration
+stops with an error. A build directory keeps the MPI it was first
+configured with: to change the MPI library, start from a new build
+directory.
+
+To check a build with MPI:
+
+- `ctest` starts the tests of the whole program (`run_...`) and
+  `parallel` with two processes, through the `mpiexec` found at the
+  configuration, and has one test more, `run_soln_processes`: the
+  solution system with two processes and with one, which must give the
+  same result. On a machine with one GPU the two processes share it.
+- `ldd build/erdst | grep mpi` shows the MPI library the program
+  loads.
+
+A build with MPI and one without can be kept side by side, in two
+build directories with two installation directories.
 
 ## Running
 
@@ -186,8 +248,16 @@ mpirun -np 8 erdst         # eight processes
 
 - The frames of the trajectory are dealt out to the processes, one
   frame per process at a time.
-- On GPUs, each process takes the GPU numbered by its rank within its
-  node, wrapping around when a node has more processes than GPUs.
+- On GPUs, start as many processes as there are GPUs to be used. Each
+  process takes the GPU numbered by its rank within its node,
+  wrapping around when a node has more processes than GPUs.
+- On CPUs, start as many processes as there are cores to be used.
+  Each process computes on one core; there are no threads.
+- Several processes need a build with MPI ("Building with MPI"
+  above), started by the launcher of the MPI it was built with. Under
+  the launcher of another MPI the processes do not see each other, and
+  each takes itself for the only one and runs the whole trajectory;
+  so do the copies of a build without MPI under any launcher.
 - An installed program finds the trajectory plugins by itself. One
   run from the build directory finds them through the environment
   variable `ERMOD_PLUGINS`, which names the directory of the plugins

@@ -182,8 +182,8 @@ the parts that use them is left for the work on performance.
 
 ## Tests
 
-`ctest --test-dir <build directory> --output-on-failure` runs them: 23
-tests, 24 with MPI.
+`ctest --test-dir <build directory> --output-on-failure` runs them: 25
+tests, 26 with MPI.
 
 - `test_realcal`, `test_realspace`, `test_fft`, `test_recpcal`,
   `test_reciprocal`, `test_engproc`, `test_device_data` : the kernels
