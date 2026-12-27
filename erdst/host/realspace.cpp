@@ -244,7 +244,7 @@ inline real_t image_distance(const NormalCell& nc, const real_t* half_cell, real
 
 // Pair by pair, as the Fortran source did it; own_erf: with
 // ermod::erf_single in place of the error function of the C library
-// (single precision only; for the tests).
+// (single precision only).
 real_t self_energy_by_pairs(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
                             const real_t* pos, const bool own_erf) {
   real_t half_cell[3];
@@ -323,8 +323,11 @@ void erf_single_each(const int n, const float* arg, float* out) {
 // all the sites after it, the error function of all of them, the
 // terms, and the terms added in the order of the pairs. Every term
 // and the order of the sum are those of self_energy_by_pairs, so that
-// with the error function of the C library (own_erf false) the value
-// is the same to the last bit.
+// the value is the same to the last bit. This is the form in use: in a
+// solution run the sum is made for every configuration, and for a
+// solute of 272 sites (36856 pairs) pair by pair with the C library
+// it took a fifth of the time of the run on a GPU; row by row 1.4
+// times less, and with ermod::erf_single 2.6 times less.
 real_t self_energy_by_rows(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
                            const real_t* pos, const bool own_erf) {
   real_t half_cell[3];
@@ -366,33 +369,39 @@ real_t self_energy_by_rows(const NormalCell& nc, const real_t screen, const int 
   return pairep;
 }
 
-// Which form real_self_energy takes. A trial: environment variable
-// ERMOD_SELF_TRIAL
-//   0  pair by pair, error function of the C library (as before; the
-//      default)
-//   1  row by row, error function of the C library: the same value
-//   2  row by row, ermod::erf_single (single precision only): differs
-//      from the C library by one step for about two arguments in a
-//      hundred, so that the sum can differ in its last bit
-//   3  pair by pair, ermod::erf_single: the value of 2, for the tests
-int self_form_setting = -1;
-int self_form() {
-  if (self_form_setting < 0) {
-    const char* e = std::getenv("ERMOD_SELF_TRIAL");
-    self_form_setting = (e != nullptr && e[0] >= '0' && e[0] <= '3' && e[1] == '\0') ? e[0] - '0' : 0;
+// Which error function: ermod::erf_single (0), or that of the C
+// library (1) when the environment variable ERMOD_LIBM_ERF is set to
+// anything but 0, as for the pair energies of the real-space part
+// (kokkos/realcal.cpp), and always in double precision. The two differ
+// by one step for about two arguments in a hundred; the sum then
+// differs in its last digits (3e-5 kcal/mol was seen for a solute of
+// 272 sites, with a rounding error of the sum itself of some 1e-3).
+int self_erf_setting = -1;
+bool self_erf_own() {
+#ifdef ERMOD_DOUBLE_PRECISION
+  return false;
+#else
+  if (self_erf_setting < 0) {
+    const char* env = std::getenv("ERMOD_LIBM_ERF");
+    const bool set = env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+    self_erf_setting = set ? 1 : 0;
   }
-  return self_form_setting;
+  return self_erf_setting == 0;
+#endif
 }
 
 }  // namespace
 
-void real_self_energy_set_form(const int form) { self_form_setting = (form >= 0 && form <= 3) ? form : 0; }
+void real_self_energy_libm(const int use) { self_erf_setting = (use < 0) ? -1 : (use != 0 ? 1 : 0); }
 
 real_t real_self_energy(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
                         const real_t* pos) {
-  const int form = self_form();
-  if (form == 0 || form == 3) return self_energy_by_pairs(nc, screen, nsite, charge, pos, form == 3);
-  return self_energy_by_rows(nc, screen, nsite, charge, pos, form == 2);
+  return self_energy_by_rows(nc, screen, nsite, charge, pos, self_erf_own());
+}
+
+real_t real_self_energy_by_pairs(const NormalCell& nc, const real_t screen, const int nsite, const real_t* charge,
+                                 const real_t* pos) {
+  return self_energy_by_pairs(nc, screen, nsite, charge, pos, self_erf_own());
 }
 
 }  // namespace ermod

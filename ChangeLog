@@ -58,6 +58,16 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     in single precision throughout (the nearest number or the one next
     to it), a quarter of the work; the results differ in the last
     digits.
+    * Self-energy of the solute (the Ewald correction within the
+    solute), single precision: summed row by row of the pairs of sites,
+    with the error function of erdst itself, and no longer pair by pair
+    with that of the C library. For a solute of 272 sites it took a
+    fifth of the time of a solution run on a GPU, and takes 2.6 times
+    less. The self-energy changes in its last digits (3e-5 kcal/mol for
+    that solute); with a flexible solute in the reference solvent the
+    weights, and with them the distributions, follow it in their last
+    digits. With ERMOD_LIBM_ERF the function of the C library is used
+    and the values are those of before.
     * Reciprocal space: the energies with the solvent molecules are
     worked out for 32 solute configurations (insertions) side by side,
     with the sums kept in vector registers, and the solvent molecules

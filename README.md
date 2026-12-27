@@ -322,7 +322,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_PLUGINS` | the directory of the trajectory plugins, for a program that is not installed (see above) |
 | `ERMOD_TIMING` | set: at its end the program prints the wall-clock time of each phase of the calculation (reading, insertion, real space, reciprocal space, accumulation, output, ...); with several processes, the mean over the processes and the largest value among them |
 | `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
-| `ERMOD_LIBM_ERF` | set: on a CPU, the error function of the C library in real space; slower (see below) |
+| `ERMOD_LIBM_ERF` | set: the error function of the C library, in real space on a CPU and in the self-energy of the solute on every device; slower (see below) |
 | `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster for a large solute, for more memory on the device; same results (see below) |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
@@ -347,7 +347,17 @@ in the last digits of the results:
   arguments in a hundred, and the slowest of the three.
 
 Use the same one for the solution and the reference solvent. On a GPU
-these variables have no effect.
+these variables have no effect on the energies with the solvent.
+
+The self-energy of the solute (the Ewald correction within the solute,
+all pairs of its sites) is worked out on the host on every device, in
+single precision with the first of these functions. With
+`ERMOD_LIBM_ERF` it is worked out with the function of the C library,
+which gives the values of the Fortran program; `ERMOD_FAST_ERF` does
+not change it. For a solute of 272 sites the two differed by 3e-5
+kcal/mol in the self-energy. In a solution run this term is needed for
+every configuration, and with the C library it takes 1.8 times as
+long.
 
 #### When to use `ERMOD_FAST_ERF`
 

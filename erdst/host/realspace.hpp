@@ -68,12 +68,21 @@ PairParams make_pair_params(int boxshp, real_t elecut, real_t lwljcut, real_t up
 // of every site and the screened interaction of every pair of sites,
 // both with a minus sign. charge (nsite) and pos (3, nsite, normal
 // coordinates) are those of the molecule.
+//
+// In single precision the error function is ermod::erf_single
+// (erf_single.hpp), or that of the C library when the environment
+// variable ERMOD_LIBM_ERF is set; in double precision that of the C
+// library.
 real_t real_self_energy(const NormalCell& nc, real_t screen, int nsite, const real_t* charge,
                         const real_t* pos);
 
-// A trial (environment variable ERMOD_SELF_TRIAL, see realspace.cpp):
-// the form real_self_energy takes, 0 .. 3. For the tests.
-void real_self_energy_set_form(int form);
+// For the tests: the same sum made pair by pair (real_self_energy
+// makes it row by row of the pairs; the two agree to the last bit),
+// and the choice of the error function: 0 ermod::erf_single, 1 the C
+// library, negative as the environment says.
+real_t real_self_energy_by_pairs(const NormalCell& nc, real_t screen, int nsite, const real_t* charge,
+                                 const real_t* pos);
+void real_self_energy_libm(int use);
 
 }  // namespace ermod
 
