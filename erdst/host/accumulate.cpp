@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstddef>
 #include <limits>
 #include <cstring>
@@ -185,7 +186,8 @@ void normalize_block(const EneParam& p, const EnergyMesh& mesh, const int divisi
 }
 
 bool molecule_sums(const EnergyMesh& mesh, const int slvmax, const int* tagpt, const int tagslt, const int nconf,
-                   const real_t* uvengy, const int* bins, MoleculeSums& sums) {
+                   const real_t* uvengy, const int* bins, MoleculeSums& sums, const int* counted, const int* open,
+                   const int nopen) {
   const int numslv = mesh.numslv, ermax = mesh.ermax;
   sums.nconf = nconf;
   sums.numslv = numslv;
@@ -299,6 +301,25 @@ bool molecule_sums(const EnergyMesh& mesh, const int slvmax, const int* tagpt, c
   // configurations side by side; the slots where it is not, in order
   sums.open.clear();
   sums.open_first.assign(static_cast<std::size_t>(nconf) + 1, 0);
+  sums.counted = counted;
+  if (counted != nullptr) {
+    // counted elsewhere: only the slots without a bin are put in order
+    // (configuration by configuration, ascending in each)
+    sums.insdst.clear();
+    std::vector<int>& codes = sums.open;
+    codes.assign(open, open + nopen);
+    std::sort(codes.begin(), codes.end());
+    int at = 0;
+    for (int c = 0; c < nconf; ++c) {
+      const std::int64_t end = static_cast<std::int64_t>(c + 1) * slvmax;
+      while (at < nopen && codes[at] < end) {
+        codes[at] -= c * slvmax;
+        ++at;
+      }
+      sums.open_first[c + 1] = at;
+    }
+    return true;
+  }
   sums.insdst.assign(static_cast<std::size_t>(ermax) * nconf, 0);
   constexpr int beside = 4;
   std::vector<int> pending[beside];
@@ -428,7 +449,8 @@ AccumulateStatus update_histogram(const EneParam& p, const Topology& t, const En
     // molecule_sums went through the molecules; what is left are those
     // whose bin is not known, in their order
     const std::size_t c = static_cast<std::size_t>(configuration);
-    const int* const counted = &sums->insdst[static_cast<std::size_t>(mesh.ermax) * c];
+    const int* const counted =
+        (sums->counted != nullptr ? sums->counted : sums->insdst.data()) + static_cast<std::size_t>(mesh.ermax) * c;
     for (int q = 0; q < mesh.ermax; ++q) insdst[q] = counted[q];
     const auto place = [&](const int k) {
       int iduv = 0;

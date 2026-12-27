@@ -70,6 +70,10 @@ void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_
 void ermod_ecorr_clear(int ermax, double* ecorr);
 void ermod_ecorr_multiply(int ermax, double factor, double* ecorr);
 void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
+void ermod_energy_counts(int regular, int numslv, int ermax, int region_stride, const double* uvcrd,
+                         const int* uvmax, const int* uvsoft, const int* region_idx, const int* region_pecore,
+                         const int* species, int maxdst, int slvmax, const ermod::real_t* uvengy, int* counts,
+                         int* open_host, int capacity, int* nopen);
 void ermod_ecorr_update(int ermax, int nconf, const double* weight, const int* first, const int* bin,
                         const int* count, double* ecorr);
 void ermod_residual_ene_soln(int maxdst, int slvmax, int nummol, real_t screen, real_t volume, const int* sltlist,
@@ -329,6 +333,13 @@ class Erdst {
   // (reference solvent; see ermod::molecule_sums)
   ermod::MoleculeSums molecule_sums_;
   bool use_molecule_sums_ = false;
+  // reference solvent, bins from the device: the molecules in every
+  // bin of every configuration, counted there, and the slots whose bin
+  // the host has to find (ermod_energy_counts)
+  std::vector<int> counts_;  // (ermax, maxdst)
+  std::vector<int> open_;    // (slvmax * maxdst) at most
+  int nopen_ = 0;
+  bool counted_ = false;
   // Measurement, for developers: with the environment variable
   // ERMOD_ACC_TIMING set, where the time of the accumulation goes is
   // printed at the end of the run (rank 0).
@@ -338,6 +349,7 @@ class Erdst {
   }();
   enum AccStep { acc_bins, acc_bins_to_host, acc_molecules, acc_configurations, acc_nstep };
   double acc_seconds_[acc_nstep] = {0, 0, 0, 0};
+  double acc_open_ = 0, acc_configurations_ = 0;  // slots left to the host, of how many configurations
   double acc_clock_ = 0;
   void acc_lap(const AccStep step) {
     if (!acc_timing_) return;
@@ -716,6 +728,11 @@ void Erdst::engconst(const int stnum) {
       bins_.assign(static_cast<std::size_t>(slvmax_) * maxdst_, 0);
       bin_species_.assign(slvmax_, 0);
       dev_create(bins_);
+      if (!soln()) {
+        counts_.assign(static_cast<std::size_t>(m_.ermax) * maxdst_, 0);
+        open_.assign(static_cast<std::size_t>(slvmax_) * maxdst_, 0);
+        dev_create(counts_);
+      }
     }
     frame_arrays_ready_ = true;
   }
@@ -784,8 +801,10 @@ void Erdst::engconst(const int stnum) {
       // configurations side by side
       // (where the bins come from a kernel; where the host has to
       // find them, that search is most of the work)
-      use_molecule_sums_ = device_bins_ && ermod::molecule_sums(m_, slvmax_, tagpt_.data(), tagslt_, maxdst_,
-                                                                uvengy_.data(), bins_.data(), molecule_sums_);
+      use_molecule_sums_ =
+          device_bins_ && ermod::molecule_sums(m_, slvmax_, tagpt_.data(), tagslt_, maxdst_, uvengy_.data(),
+                                               bins_.data(), molecule_sums_, counted_ ? counts_.data() : nullptr,
+                                               open_.data(), nopen_);
       acc_lap(acc_molecules);
       for (int cnt = 1; cnt <= maxdst_; ++cnt) update_histogram(cnt);
       use_molecule_sums_ = false;
@@ -962,8 +981,26 @@ void Erdst::get_uv_energy_refs(const int stnum) {
 // then only counts (update_histogram).
 void Erdst::find_bins() {
   acc_start();
+  counted_ = false;
   if (!device_bins_) return;
   for (int k = 0; k < slvmax_; ++k) bin_species_[k] = m_.uvspec[tagpt_[k] - 1];
+  // reference solvent: counted on the device, unless a slot has no
+  // solvent species (the host then reports that)
+  bool countable = !soln();
+  for (int k = 0; k < slvmax_ && countable; ++k) countable = (bin_species_[k] > 0 && tagpt_[k] != tagslt_);
+  if (countable) {
+    ermod_energy_counts(m_.regular ? 1 : 0, m_.numslv, m_.ermax, EnergyMesh::regions + 2, m_.uvcrd.data(),
+                        m_.uvmax.data(), m_.uvsoft.data(), m_.region_idx.data(), m_.region_pecore.data(),
+                        bin_species_.data(), maxdst_, slvmax_, dev(uvengy_), dev(counts_), open_.data(),
+                        static_cast<int>(open_.size()), &nopen_);
+    acc_lap(acc_bins);
+    dev_to_host(counts_);
+    acc_lap(acc_bins_to_host);
+    counted_ = true;
+    acc_open_ += nopen_;
+    acc_configurations_ += maxdst_;
+    return;
+  }
   ermod_energy_bins(soln() ? 1 : 0, m_.regular ? 1 : 0, m_.numslv, m_.ermax, EnergyMesh::regions + 2,
                     m_.uvcrd.data(), m_.uvmax.data(), m_.uvsoft.data(), m_.region_idx.data(),
                     m_.region_pecore.data(), bin_species_.data(), maxdst_, slvmax_, dev(uvengy_), dev(bins_));
@@ -984,7 +1021,7 @@ void Erdst::update_histogram(const int cnt) {
       &uvengy_[static_cast<std::size_t>(slvmax_) * (cnt - 1)], slvmax_, tagpt_.data(), tagslt_, insdst_.data(),
       &flceng_[static_cast<std::size_t>(m_.numslv) * (cnt - 1)], slnuv_.data(), minuv_.data(), maxuv_.data(),
       edens_.data(), eself_.data(), totals_, engnmfc, where_pti, where_engval, top_pti, top_engval,
-      device_bins_ ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr,
+      (device_bins_ && !counted_) ? &bins_[static_cast<std::size_t>(slvmax_) * (cnt - 1)] : nullptr,
       use_molecule_sums_ ? &molecule_sums_ : nullptr, cnt - 1);
 
   auto show = [](const real_t engval, const int pti) {
@@ -1232,8 +1269,8 @@ void Erdst::report_times() {
   par::reduce(most, Stopwatch::nphase + 1, par::Op::max, 0);
   // ERMOD_ACC_TIMING: the accumulation of this process, step by step
   if (myrank_ == 0 && acc_timing_) {
-    static const char* const names[acc_nstep] = {"bins found (kernel)", "bins to the host", "molecules of the frame at once",
-                                                 "configuration by configuration"};
+    static const char* const names[acc_nstep] = {"bins found, or counted (kernel)", "bins or counts to the host",
+                                                 "molecules of the frame at once", "configuration by configuration"};
     double total = 0;
     for (int i = 0; i < acc_nstep; ++i) total += acc_seconds_[i];
     std::fprintf(stderr, "\nAccumulation (ERMOD_ACC_TIMING), seconds\n");
@@ -1241,6 +1278,9 @@ void Erdst::report_times() {
       std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", names[i], acc_seconds_[i],
                    total > 0 ? 100.0 * acc_seconds_[i] / total : 0.0);
     std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
+    if (acc_configurations_ > 0)
+      std::fprintf(stderr, "   counted on the device; slots whose bin the host found: %.1f a configuration\n",
+                   acc_open_ / acc_configurations_);
   }
 
   // Process 0 decides whether the table is printed: the environment

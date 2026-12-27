@@ -43,6 +43,9 @@ void ermod_ecorr_divide(int ermax, double divisor, double* ecorr);
 void ermod_ecorr_update(int ermax, int nconf, const double* weight, const int* first, const int* bin,
                         const int* count, double* ecorr);
 void ermod_ecorr_set_method(int method);
+void ermod_energy_counts(int regular, int numslv, int ermax, int region_stride, const double* uvcrd, const int* uvmax,
+                         const int* uvsoft, const int* region_idx, const int* region_pecore, const int* species,
+                         int maxdst, int slvmax, const R* uvengy, int* counts, int* open_host, int capacity, int* nopen);
 void ermod_energy_bins(int soln, int regular, int numslv, int ermax, int region_stride, const double* uvcrd,
                        const int* uvmax, const int* uvsoft, const int* region_idx, const int* region_pecore,
                        const int* species, int maxdst, int slvmax, const R* uvengy, int* bins);
@@ -338,10 +341,15 @@ int main(int argc, char** argv) {
           const ermod::MeshStatus st =
               (pti > 0) ? ermod::getiduv(m, soln ? ermod::SLT_SOLN : ermod::SLT_REFS_RIGID, pti, uv[q], iduv, top)
                         : ermod::MeshStatus::eng_bug;
+          // the last bin of a species is given only for an energy of
+          // 1000 or more in the reference solvent, and must be given
+          // for one above the mesh there
+          const bool top_allowed = !soln && uv[q] >= R(1.0e3);
           if (bins[q] != 0) {
             ++given;
-            if (bins[q] < 0 || st != ermod::MeshStatus::ok || top || iduv != bins[q]) ++wrong;
+            if (bins[q] < 0 || st != ermod::MeshStatus::ok || (top && !top_allowed) || iduv != bins[q]) ++wrong;
           }
+          if (pti > 0 && !soln && uv[q] == R(3.0e7) && bins[q] == 0) ++wrong;
           // an energy in the linear part, away from the edges: no reason not to give its bin
           if (q % 10 < 4 && pti > 0) {
             ++plain;
@@ -353,6 +361,33 @@ int main(int argc, char** argv) {
         std::printf("energy_bins %-8s %-9s %5d of %5d given, %d wrong; ordinary energies: %d of %d given  %s\n",
                     soln ? "solution" : "refs", m.regular ? "regular" : "read mesh", given, slvmax * maxdst, wrong,
                     plain_given, plain, ok ? "ok" : "FAIL");
+        // the same counted on the device (reference solvent): the
+        // molecules in every bin, and the slots left to the host
+        if (!soln) {
+          std::vector<int> counts(std::size_t(m.ermax) * maxdst, -3), open(slvmax * maxdst, -1);
+          auto d_counts = to_device("counts", counts);
+          int nopen = -1;
+          ermod_energy_counts(m.regular ? 1 : 0, m.numslv, m.ermax, stride, m.uvcrd.data(), m.uvmax.data(),
+                              m.uvsoft.data(), m.region_idx.data(), m.region_pecore.data(), species.data(), maxdst,
+                              slvmax, d_uv.data(), d_counts.data(), open.data(), int(open.size()), &nopen);
+          counts = to_host(d_counts);
+          std::vector<int> want(counts.size(), 0), want_open;
+          for (int q = 0; q < slvmax * maxdst; ++q) {
+            if (bins[q] > 0)
+              ++want[std::size_t(m.ermax) * (q / slvmax) + (bins[q] - 1)];
+            else
+              want_open.push_back(q);
+          }
+          bool same = (nopen == int(want_open.size())) && (counts == want);
+          if (same) {
+            std::vector<int> got_open(open.begin(), open.begin() + nopen);
+            std::sort(got_open.begin(), got_open.end());
+            same = (got_open == want_open);
+          }
+          if (!same) ++nfail;
+          std::printf("energy_counts refs   %-9s %5d slots left to the host; counts and slots as from the bins  %s\n",
+                      m.regular ? "regular" : "read mesh", nopen, same ? "ok" : "FAIL");
+        }
       }
     }
     ermod::engproc_release();  // the lists of ecorr_update on the device

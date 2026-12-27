@@ -2010,10 +2010,25 @@ int main() {
           a.eself.assign(m.esmax, 0.0);
           return a;
         };
-        Sums one = fresh(), all = fresh();
-        ermod::MoleculeSums sums;
+        Sums one = fresh(), all = fresh(), dev = fresh();
+        ermod::MoleculeSums sums, sums_counted;
         const bool usable = ermod::molecule_sums(m, slvmax, tagpt.data(), tagslt, nconf, uv.data(), known, sums);
         same = same && usable;
+        // the counting done elsewhere (as a device does): the counts,
+        // and the slots without a bin in no order
+        std::vector<int> counted(std::size_t(m.ermax) * nconf, 0), open;
+        for (int c = 0; c < nconf; ++c)
+          for (int k = 0; k < slvmax; ++k) {
+            if (tagpt[k] == tagslt) continue;
+            const int b = bins[std::size_t(slvmax) * c + k];
+            if (b > 0)
+              ++counted[std::size_t(m.ermax) * c + (b - 1)];
+            else
+              open.push_back(c * slvmax + k);
+          }
+        for (std::size_t q = open.size(); q > 1; --q) std::swap(open[q - 1], open[std::size_t(uniform() * double(q))]);
+        same = same && ermod::molecule_sums(m, slvmax, tagpt.data(), tagslt, nconf, uv.data(), nullptr, sums_counted,
+                                            counted.data(), open.data(), int(open.size()));
         for (int c = 0; c < nconf && usable; ++c) {
           double w1 = 0, w2 = 0;
           int where1 = 0, where2 = 0, top1 = 0, top2 = 0;
@@ -2029,9 +2044,19 @@ int main() {
                                                all.slnuv.data(), all.minuv.data(), all.maxuv.data(), all.edens.data(),
                                                all.eself.data(), all.totals, w2, where2, wv2, top2, tv2,
                                                known != nullptr ? known + std::size_t(slvmax) * c : nullptr, &sums, c);
+          double w3 = 0;
+          int where3 = 0, top3 = 0;
+          R wv3 = 0, tv3 = 0;
+          const S s3 = ermod::update_histogram(p, t, m, R(1.25), R(0.8), volume, e0, &uv[std::size_t(slvmax) * c], slvmax,
+                                               tagpt.data(), tagslt, dev.insdst.data(), dev.flceng.data(),
+                                               dev.slnuv.data(), dev.minuv.data(), dev.maxuv.data(), dev.edens.data(),
+                                               dev.eself.data(), dev.totals, w3, where3, wv3, top3, tv3, nullptr,
+                                               &sums_counted, c);
           ++cases;
           same = same && s1 == s2 && where1 == where2 && top1 == top2 && std::memcmp(&wv1, &wv2, sizeof(R)) == 0 &&
                  std::memcmp(&tv1, &tv2, sizeof(R)) == 0 && std::memcmp(&w1, &w2, sizeof(double)) == 0;
+          same = same && s1 == s3 && where1 == where3 && top1 == top3 && std::memcmp(&wv1, &wv3, sizeof(R)) == 0 &&
+                 std::memcmp(&tv1, &tv3, sizeof(R)) == 0 && std::memcmp(&w1, &w3, sizeof(double)) == 0;
           if (variant == 2 && c == 13) {
             same = same && s1 == S::eng_min && where1 == m.uvspec[tagpt[200] - 1] && wv1 == R(-500.0);
             break;  // the program stops here
@@ -2043,6 +2068,13 @@ int main() {
                  std::memcmp(one.edens.data(), all.edens.data(), one.edens.size() * sizeof(double)) == 0 &&
                  std::memcmp(one.eself.data(), all.eself.data(), one.eself.size() * sizeof(double)) == 0 &&
                  std::memcmp(&one.totals, &all.totals, sizeof(ermod::Totals)) == 0;
+          same = same && one.insdst == dev.insdst &&
+                 std::memcmp(one.flceng.data(), dev.flceng.data(), one.flceng.size() * sizeof(R)) == 0 &&
+                 std::memcmp(one.minuv.data(), dev.minuv.data(), one.minuv.size() * sizeof(R)) == 0 &&
+                 std::memcmp(one.maxuv.data(), dev.maxuv.data(), one.maxuv.size() * sizeof(R)) == 0 &&
+                 std::memcmp(one.edens.data(), dev.edens.data(), one.edens.size() * sizeof(double)) == 0 &&
+                 std::memcmp(one.eself.data(), dev.eself.data(), one.eself.size() * sizeof(double)) == 0 &&
+                 std::memcmp(&one.totals, &dev.totals, sizeof(ermod::Totals)) == 0;
         }
       }
       // a solvent molecule without a solvent species: not for
@@ -2055,7 +2087,7 @@ int main() {
         same = same && (!no_species || !ermod::molecule_sums(m, slvmax, tagpt.data(), 99, 1, uv.data(), none.data(), sums));
       }
       char what[160];
-      std::snprintf(what, sizeof(what), "accumulation: the molecules of a frame at once, %d configurations: same bits", cases);
+      std::snprintf(what, sizeof(what), "accumulation: the molecules of a frame at once, counted here and elsewhere, %d configurations: same bits", cases);
       expect(same, what);
     }
 

@@ -124,8 +124,9 @@ void normalize_block(const EneParam& p, const EnergyMesh& mesh, int division, do
 //              top_pti = -1 (the caller warns once about it)
 //   bins     : null, or (slvmax) the bin of every uvengy(k) where it is
 //              already known (as iduv of getiduv), 0 where not; a
-//              known bin must be the one getiduv would give, and never
-//              the last bin of a species
+//              known bin must be the one getiduv would give, and the
+//              last bin of a species only for an energy of 1000 or
+//              more, since below that the caller is to be told
 //   sums, configuration : null, or what molecule_sums found for all
 //              the configurations of the frame, and which of them
 //              (from 0) this one is; update_histogram then does not go
@@ -159,6 +160,7 @@ struct MoleculeSums {
   std::vector<int> species;         // (slvmax) solvent species of every slot, 0 for the solute itself
   std::vector<int> run_first;       // slots of the same species that follow each other: where each run starts, and slvmax
   std::vector<int> insdst;          // (ermax, nconf) molecules in every bin, those whose bin is known
+  const int* counted = nullptr;     // the same counted elsewhere: then in place of insdst
   std::vector<real_t> flceng;       // (numslv, nconf) sum of the energies with every species
   std::vector<real_t> minuv, maxuv; // (numslv, nconf) their range; +infinity and -infinity where there are none
   std::vector<int> open_first;      // (nconf + 1)
@@ -171,8 +173,16 @@ struct MoleculeSums {
 // False, with nothing to be used in sums, if a solvent molecule has no
 // solvent species: update_histogram then has to go through the
 // molecules itself, and reports it.
+//
+// The counting can also have been done elsewhere (on a device):
+//   counted   : null, or (ermax, nconf) the number of molecules in
+//               every bin, those whose bin is known; it must stay as
+//               it is while sums is in use. bins is then not looked at.
+//   open, nopen : with counted, the slots whose bin is not known, as
+//               configuration * slvmax + slot from 0, in any order
 bool molecule_sums(const EnergyMesh& mesh, int slvmax, const int* tagpt, int tagslt, int nconf,
-                   const real_t* uvengy, const int* bins, MoleculeSums& sums);
+                   const real_t* uvengy, const int* bins, MoleculeSums& sums, const int* counted = nullptr,
+                   const int* open = nullptr, int nopen = 0);
 
 // Is solute molecule tagslt outside the region or the range of
 // structures that the settings restrict the analysis to? The geometry
