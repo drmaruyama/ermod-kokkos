@@ -46,7 +46,7 @@ many threads.
 
 | Step | Single thread | Many threads |
 |---|---|---|
-| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site |
+| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site; with few listed pairs (a solution system), one thread per site of the solute in a listed pair |
 | Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, the charges spread by one thread per row of a grid |
 | Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | `gather_energy_woven`: the grids of 16 configurations woven into one array, one thread per molecule and 16 configurations (fewer than 16: the kernel, one thread per molecule and configuration) |
 | Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by blocks of rows: one thread per column and 16 rows, from a table of the molecules in every occupied bin of every configuration |

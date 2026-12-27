@@ -421,6 +421,11 @@ what a GPU does fastest.
   So it is worth setting for a large solute in the reference solvent
   when the device has the memory to spare, and makes no difference
   for a small one.
+- When few pairs are listed, as in a solution system with its one
+  solute molecule, the program takes a third way by itself, whatever
+  the variable says: one thread for every site of the solute in a
+  listed pair. It does so up to 4 million of these (listed pairs times
+  sites of the solute), which takes 16 MB at most. Same results.
 - On a CPU (Kokkos Serial) the variable has no effect.
 
 ## Performance

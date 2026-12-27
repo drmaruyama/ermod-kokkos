@@ -75,6 +75,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     solution system with PME they are no longer made a second time for
     every solute molecule; a warning about the cell ("cell", "cel2") is
     then printed once per configuration. Same results.
+    * Real space on a GPU with few pairs of molecules within reach (a
+    solution system): one thread for every site of the solute in a
+    listed pair instead of one long thread per pair; and the sphere of
+    a solute configuration is made by one thread per site and then one
+    per configuration. Same results.
     * Host side: the spline weights of many sites and the self-energy
     of the solute are compiled for AVX2 and AVX-512 as well as for the
     instructions every x86-64 processor has, in the same build, and the

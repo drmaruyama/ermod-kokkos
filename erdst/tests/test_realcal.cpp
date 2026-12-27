@@ -44,6 +44,8 @@ void ermod_realcal_set_list(int way);
 std::int64_t ermod_realcal_listed();
 std::int64_t ermod_realcal_listed_sites();
 void ermod_realcal_set_site_limit(std::int64_t n);
+int ermod_realcal_last_way();
+void ermod_realcal_set_short_pair_list(std::int64_t n);
 std::int64_t ermod_realcal_skipped();
 void ermod_realcal_soln(const ermod::PairParams*, int maxdst, int slvmax,
                         int ismax, int nummol, int numatm, int numatm_ext,
@@ -531,7 +533,10 @@ int main(int argc, char** argv) {
           // all pairs with the test of the spheres (0), the pairs of
           // molecules within reach listed first (1), and the sites
           // listed too (2), and the sites asked for but too many for
-          // the list (3: the call is then done with the list of pairs).
+          // the list (3: the call is then done with the list of pairs),
+          // and the listed pairs with a thread per site of the solute
+          // (4), which the program takes by itself when the listed
+          // pairs are few (5) and not when they are many (6).
           // Same bits as with every pair looked at; the lists must
           // hold the pairs the kernel does not leave out, and sites
           // only where they are asked for and fit.
@@ -539,10 +544,16 @@ int main(int argc, char** argv) {
             const std::int64_t expect = pairs - skipped - (refs ? 0 : ncolumn);  // less the solute itself
             int list_differ = 0, list_wrong = 0;
             std::int64_t sites = 0;
-            for (int way = 0; way <= 3; ++way) {
+            for (int way = 0; way <= 6; ++way) {
               auto d_uv = to_device("uvengy", start);
-              ermod_realcal_set_list(way == 3 ? 2 : way);
+              ermod_realcal_set_list(way == 3 ? 2 : way == 4 ? 3 : way >= 5 ? 1 : way);
               if (way == 3) ermod_realcal_set_site_limit(1);
+              // 5 and 6: the choice the program makes when the pairs
+              // are listed, through the entry of the listed form
+              if (way >= 5) {
+                ermod_realcal_set_list(4);  // the lists, with the choice of the program among them
+                ermod_realcal_set_short_pair_list(way == 5 ? 1000000000 : 1);
+              }
               switch (kernel) {
                 case SOLN:
                   ermod_realcal_soln(&p, 1, slvmax, ismax, b.nummol, b.numatm, b.numatm_ext, b.ntype,
@@ -563,8 +574,14 @@ int main(int argc, char** argv) {
               }
               ermod_realcal_set_list(-1);
               ermod_realcal_set_site_limit(0);
+              ermod_realcal_set_short_pair_list(0);
               if (way >= 1 && ermod_realcal_listed() != expect) ++list_wrong;
-              if ((way == 1 || way == 3) && ermod_realcal_listed_sites() != 0) ++list_wrong;
+              if ((way == 1 || way >= 3) && ermod_realcal_listed_sites() != 0) ++list_wrong;
+              if (expect > 0) {
+                const int did = ermod_realcal_last_way();
+                const int should = (way == 2) ? 2 : (way == 4 || way == 5) ? 3 : 1;
+                if (way >= 1 && did != should) ++list_wrong;
+              }
               if (way == 2) {
                 sites = ermod_realcal_listed_sites();
                 // every listed pair has at least no site, at most all
