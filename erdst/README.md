@@ -81,6 +81,16 @@ Rules these forms follow, learned the hard way:
   Sorting the solvent molecules into cells to make that list was tried
   as well and brought nothing: testing every pair of molecules is a
   small part of the time.
+- On a GPU it counts that threads next to each other read the same
+  memory, more than that none of them idles. In the real-space part,
+  the listed pairs of molecules were put in the order of their number
+  of sites within reach, so that every thread of a group had a site
+  to work on in every step where before one in six had: the energies
+  took longer than before, for a sixth of the steps. The list of
+  sites, where neighbours work on consecutive sites of one solute
+  configuration against one solvent molecule, takes a quarter of the
+  time for the same pair energies (comment at `real_timing` in
+  `kokkos/realcal.cpp`).
 - On a GPU, too, a thread should use all of what it fetches and work
   out once what several results share. The reciprocal-space energies
   became 3.5 times faster when one thread took a molecule and 16
@@ -214,8 +224,10 @@ the rest), waiting for the device first, and prints the sums to
 standard error at the end of the run. `ERMOD_CORR_TIMING` does the
 same for the update of the correlation matrix (lists on the host,
 lists to the device, table, additions) and prints the sizes that
-decide its work. It is how the largest steps were found; the results
-are the same with and without them.
+decide its work, and `ERMOD_REAL_TIMING` for the real-space part
+(spheres, list of pairs, list of sites, energies, sums), with the
+numbers of pairs and sites listed. It is how the largest steps were
+found; the results are the same with and without them.
 
 After a change that is meant to alter results, the references are
 renewed by copying `aveuv.tt`, `weight_*`, `uvrange.tt` and `flcuv.tt`
