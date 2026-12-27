@@ -5,8 +5,8 @@ by the energy representation method. This repository holds its program
 `erdst`, which computes the energy distribution functions from
 molecular-dynamics trajectories, written in C++ with
 [Kokkos](https://kokkos.org): one source runs on NVIDIA GPUs and on
-CPUs (one MPI process per core), and should run on the other devices
-Kokkos supports.
+CPUs (one MPI process per core), has been built for AMD GPUs, and
+should run on the other devices Kokkos supports.
 
 The solvation free energy is obtained from the output of `erdst` with
 [pyslvfe](https://github.com/drmaruyama/pyslvfe). For the method, the
@@ -34,6 +34,8 @@ results.
   the steps below install Kokkos 5.3.1 and Kokkos-FFT 2.0.0, the
   versions this program was developed with
 - For NVIDIA GPUs: the CUDA toolkit, 12.2 or later (cuFFT comes with it)
+- For AMD GPUs: ROCm, with its compilers (`amdclang`, `amdclang++`)
+  and its FFT library
 - For CPUs: FFTW 3, with both its single- and its double-precision
   library (`libfftw3f`, `libfftw3`)
 - MPI with its C++ compiler wrapper, to run several processes (one per
@@ -68,6 +70,25 @@ cmake -B build-cuda \
 cmake --build build-cuda -j
 cmake --install build-cuda
 ```
+
+For AMD GPUs (ROCm must be in the environment), with the C++ compiler
+of ROCm:
+
+```
+cmake -B build-hip \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=amdclang++ \
+  -DKokkos_ENABLE_HIP=ON \
+  -DKokkos_ENABLE_SERIAL=ON \
+  -DKokkos_ARCH_AMD_GFX90A=ON \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-hip
+cmake --build build-hip -j
+cmake --install build-hip
+```
+
+`Kokkos_ARCH_AMD_GFX90A` names the kind of GPU, here the MI200 series
+(`Kokkos_ARCH_AMD_GFX942` for the MI300 series; the Kokkos
+documentation lists the names).
 
 For CPUs:
 
@@ -117,6 +138,19 @@ cmake --build build-cuda -j
 cmake --install build-cuda
 ```
 
+For AMD GPUs (uses the FFT library of ROCm; `ROCM_PATH` is the
+directory ROCm is installed in, usually set with its module):
+
+```
+cmake -B build-hip \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=amdclang++ \
+  -DCMAKE_PREFIX_PATH="$HOME/opt/kokkos-hip;$ROCM_PATH" \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-fft-hip
+cmake --build build-hip -j
+cmake --install build-hip
+```
+
 For CPUs (uses FFTW; `FFTW_ROOT` is the directory FFTW is installed
 in, needed when it is not in a standard place):
 
@@ -147,6 +181,22 @@ ctest --test-dir build --output-on-failure    # on a machine with a GPU
 cmake --install build
 ```
 
+For AMD GPUs, with the compilers of ROCm; `ROCM_PATH` is among the
+directories CMake searches, so that the libraries of ROCm that Kokkos
+and Kokkos-FFT ask for are found:
+
+```
+cmake -S erdst -B build-hip \
+  -DCMAKE_C_COMPILER=amdclang \
+  -DCMAKE_CXX_COMPILER=amdclang++ \
+  -DERMOD_ENABLE_MPI=ON \
+  -DCMAKE_PREFIX_PATH="$HOME/opt/kokkos-hip;$HOME/opt/kokkos-fft-hip;$ROCM_PATH" \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/ermod-kokkos-hip
+cmake --build build-hip -j
+ctest --test-dir build-hip --output-on-failure    # on a machine with a GPU
+cmake --install build-hip
+```
+
 For CPUs:
 
 ```
@@ -165,7 +215,7 @@ cmake --install build-cpu
 Use the C++ compiler Kokkos was built with, and a separate build
 directory per machine and per kind of device.
 
-Both are builds with MPI, for several processes on one trajectory: one
+All are builds with MPI, for several processes on one trajectory: one
 process per GPU, or one per core. `ERMOD_ENABLE_MPI=ON` is the default
 and is written out above only to show it. With
 `-DERMOD_ENABLE_MPI=OFF` the same commands build a program for a
@@ -192,14 +242,14 @@ The same holds for GPUs and for CPUs:
   with before configuring; the program must later be started by the
   launcher of that same MPI.
 - `CMAKE_CXX_COMPILER` stays the compiler Kokkos was built with (`g++`
-  above). The MPI wrapper is not put in its place: CMake looks MPI up
+  or `amdclang++` above). The MPI wrapper is not put in its place: CMake looks MPI up
   by itself and links it to the one part of the program that calls it.
 - Kokkos and Kokkos-FFT are the installations of steps 1 and 2 as they
   are. Neither is built with MPI, and one installation serves builds
   of `erdst` with and without it. On CPUs, FFTW is used without its
   MPI and thread libraries.
-- On GPUs, the MPI library does not have to be built for CUDA
-  ("CUDA-aware"): only memory of the host is handed to MPI.
+- On GPUs, the MPI library does not have to be built for CUDA or for
+  ROCm ("GPU-aware"): only memory of the host is handed to MPI.
 
 When `mpicxx` is not in `PATH`, or when several MPI libraries are
 installed, name the wrapper of the one to use by adding
@@ -456,8 +506,10 @@ MPI. On the same input, the results agree with those of the Fortran
 program this one was written from, up to the last digits (see
 "Reproducibility"). Double precision, several GPUs with MPI, PPPM and
 bare Coulomb interaction have been run only in the tests of this
-repository, not on real systems. Other devices, and processors other
-than x86-64, have not been tried.
+repository, not on real systems. For AMD GPUs (Kokkos HIP, with the
+compilers of ROCm) the program has been built; its results and its
+speed there have not been checked yet. Other devices, and processors
+other than x86-64, have not been tried.
 
 The `extensions/` variants of ERmod have not been carried over.
 
