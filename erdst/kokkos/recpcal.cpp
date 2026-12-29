@@ -1249,8 +1249,19 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   // the host. The order is fixed, whatever the threads do.
   const bool ms1_even = (ms1 % 2 == 0);
   const ResidentView<const real_t*> engfac_flat(engfac_p, nhalf);
-  if (static_cast<int>(scratch.self_planes.extent(0)) != ms3 ||
-      static_cast<int>(scratch.self_planes.extent(1)) < nbatch) {
+  // (Without a place for the self-energies on the host, the sums of
+  // the planes stay on the device, in the columns of the slots, until
+  // ermod_recpcal_self_energies_end fetches those of all batches of
+  // the configuration at once: a batch then goes through its steps
+  // without waiting for the host in the middle.)
+  const bool deferred = (self_energy_host == nullptr);
+  const int column0 = deferred ? first - 1 : 0;
+  if (deferred) {
+    if (static_cast<int>(scratch.self_planes.extent(0)) != ms3 ||
+        static_cast<int>(scratch.self_planes.extent(1)) < column0 + nbatch)
+      Kokkos::abort("ermod recpcal: ermod_recpcal_self_energies_begin was not called for these slots");
+  } else if (static_cast<int>(scratch.self_planes.extent(0)) != ms3 ||
+             static_cast<int>(scratch.self_planes.extent(1)) < nbatch) {
     scratch.self_planes = ermod::DeviceView<real_t**>();
     scratch.self_planes = ermod::DeviceView<real_t**>(
         Kokkos::view_alloc(std::string("ermod::recpcal::self_planes"), Kokkos::WithoutInitializing), ms3, nbatch);
@@ -1276,10 +1287,10 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
               sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
             }
           }
-          self_planes(plane, b) = sum;
+          self_planes(plane, column0 + b) = sum;
         });
   }
-  {
+  if (!deferred) {
     std::vector<real_t> planes(static_cast<std::size_t>(ms3) * nbatch);
     Kokkos::deep_copy(ermod::FortranView<real_t**>(planes.data(), ms3, nbatch),
                       Kokkos::subview(self_planes, Kokkos::ALL, std::pair<int, int>(0, nbatch)));
@@ -1309,6 +1320,37 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   // ---- 5. back to real space
   ermod_fft_batch_c2r(plans, rcp_p, grids_p);
   lap(GridTimes::backward);
+}
+
+// The self-energies of the slots of a configuration whose grids are
+// made in several batches (ermod_recpcal_solute_grids without a place
+// for them on the host): room for the sums of the planes of "total"
+// slots before the first batch, ...
+void ermod_recpcal_self_energies_begin(int ms3, int total) {
+  SoluteScratch& scratch = solute_scratch();
+  if (static_cast<int>(scratch.self_planes.extent(0)) != ms3 ||
+      static_cast<int>(scratch.self_planes.extent(1)) < total) {
+    scratch.self_planes = ermod::DeviceView<real_t**>();
+    scratch.self_planes = ermod::DeviceView<real_t**>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::self_planes"), Kokkos::WithoutInitializing), ms3, total);
+  }
+}
+// ... and after the last one the sums to the host, added there plane
+// by plane in order, as for a single batch.
+void ermod_recpcal_self_energies_end(int ms3, int total, ermod::real_t* self_energy_host) {
+  if (total <= 0) return;
+  const bool timing = grid_timing();
+  Kokkos::Timer timer;
+  SoluteScratch& scratch = solute_scratch();
+  std::vector<real_t> planes(static_cast<std::size_t>(ms3) * total);
+  Kokkos::deep_copy(ermod::FortranView<real_t**>(planes.data(), ms3, total),
+                    Kokkos::subview(scratch.self_planes, Kokkos::ALL, std::pair<int, int>(0, total)));
+  for (int b = 0; b < total; ++b) {
+    real_t sum = 0;
+    for (int plane = 0; plane < ms3; ++plane) sum += planes[static_cast<std::size_t>(ms3) * b + plane];
+    self_energy_host[b] = sum;
+  }
+  if (timing) grid_times().seconds[GridTimes::self_energy] += timer.seconds();
 }
 
 // for the tests: how a single thread spreads the charges (see

@@ -51,6 +51,8 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst, ermod::rea
 int ermod_recpcal_solute_grid_clears();
 int ermod_recpcal_grid_timing();
 double ermod_recpcal_cache_megabytes();
+void ermod_recpcal_self_energies_begin(int ms3, int total);
+void ermod_recpcal_self_energies_end(int ms3, int total, ermod::real_t* self_energy_host);
 void ermod_recpcal_grid_time(int step, double seconds);
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
@@ -280,6 +282,8 @@ class Reciprocal {
       splval_.resize(per_slot * block);
       grdval_.resize(static_cast<std::size_t>(3) * stmax * block);
       tagslt_block_.resize(block);
+      // the self-energies of all batches come to the host together
+      ermod_recpcal_self_energies_begin(ms_[2], maxdst);
       for (int first = 1; first <= maxdst; first += block) {
         const int nb = std::min(block, maxdst - first + 1);
         timer.reset();
@@ -295,8 +299,9 @@ class Reciprocal {
         if (timing) ermod_recpcal_grid_time(1, timer.seconds());
         ermod_recpcal_solute_grids(first, nb, stmax, order_, ms_[0], ms_[1], ms_[2], nummol_, numatm,
                                    tagslt_block_.data(), splval_.data(), grdval_.data(), mol_begin_index_dev,
-                                   charge_dev, cnvslt_.data(), engfac_.data(), &self_energy_[first - 1]);
+                                   charge_dev, cnvslt_.data(), engfac_.data(), nullptr);
       }
+      ermod_recpcal_self_energies_end(ms_[2], maxdst, self_energy_.data());
       return;
     }
 
