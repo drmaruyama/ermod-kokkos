@@ -551,12 +551,13 @@ bool grid_timing();
 // blocks there are too few threads; with too many, too much memory.
 // Every thread does what it did, so the values are the same.
 //
-// The blocks of a kernel are kept within ERMOD_GATHER_MB megabytes
+// The blocks of a kernel are kept within ERMOD_CACHE_MB megabytes
 // (60 unless set; 0: all blocks in one kernel), in groups of equal
-// size.
+// size. The potential grids of the solute are made in batches within
+// the same size (kokkos/reciprocal.cpp), for the same reason.
 double gather_megabytes() {
   static const double mb = [] {
-    const char* env = std::getenv("ERMOD_GATHER_MB");
+    const char* env = std::getenv("ERMOD_CACHE_MB");
     if (env == nullptr || env[0] == '\0') return 60.0;
     const double v = std::atof(env);
     return v > 0 ? v : 0.0;
@@ -869,7 +870,7 @@ void grid_times_print() {
                  "\nReciprocal-space energies from woven grids (ERMOD_GRID_TIMING): %ld calls, %.0f grids,\n"
                  "   %.0f solvent molecules a call; seconds\n",
                  e.calls, e.slots, e.molecules / static_cast<double>(e.calls));
-    std::fprintf(stderr, "   (last call: %d blocks of %d grids, %d blocks per kernel; ERMOD_GATHER_MB %g)\n", e.blocks,
+    std::fprintf(stderr, "   (last call: %d blocks of %d grids, %d blocks per kernel; ERMOD_CACHE_MB %g)\n", e.blocks,
                  woven_width, e.blocks_per_kernel, gather_megabytes());
     std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "grids woven", e.weave, total > 0 ? 100.0 * e.weave / total : 0.0);
     std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "energies of the solvent molecules", e.gather,
@@ -921,6 +922,9 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst,
 // (10) and on its way to the device (11), in the spline weights of the
 // solvent on the host (12) and on their way to the device (13).
 int ermod_recpcal_grid_timing() { return grid_timing() ? 1 : 0; }
+// ERMOD_CACHE_MB: the megabytes the kernels of a step should stay
+// within (0: no limit)
+double ermod_recpcal_cache_megabytes() { return gather_megabytes(); }
 void ermod_recpcal_grid_time(int step, double seconds) {
   if (step == 0) grid_times().seconds[GridTimes::clear] += seconds;
   if (step == 1) grid_times().seconds[GridTimes::splines] += seconds;

@@ -139,14 +139,16 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     at a time, and one thread works out the energies of a solvent
     molecule with 16 configurations; 3.5 times faster. The woven array
     takes as much device memory as the grids. The values are the same.
-    * Reciprocal space, many insertions a frame: the energies are
+    * Reciprocal space, many insertions a frame: the kernels work on
+    as many grids at a time as lie within 60 MB (ERMOD_CACHE_MB), which
+    the device can hold in its cache, and no longer on all grids of
+    the frame, or a quarter of a gigabyte of them. The energies are
     taken from the potential grids a few blocks of 16 insertions per
-    kernel (as many as lie within 60 MB; ERMOD_GATHER_MB), and no
-    longer all insertions of the frame in one kernel, whose threads
-    read all over more memory than the cache of the device holds. For
-    a million insertions into 3000 water molecules (grid 48 x 48 x 48,
-    order 6) on a GeForce RTX 4080: 8.9 s in place of 28.9 s. The
-    values are the same.
+    kernel, and the grids are made in batches of that size. For a
+    million insertions into 3000 water molecules (grid 48 x 48 x 48,
+    order 6) on a GeForce RTX 4080: the energies 8.9 s in place of
+    28.9 s, the grids 8.9 s in place of 14.4 s, the run 42 s in place
+    of 67 s. The values are the same.
     * The potential grids of the solute configurations (insertions) of
     a frame are made together, with one kernel and one batched
     transform, instead of half a dozen kernels per configuration.

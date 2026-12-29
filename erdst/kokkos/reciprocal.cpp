@@ -50,6 +50,7 @@ void* ermod_fft_plan_c2r(int n1, int n2, int n3);
 void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst, ermod::real_t* cnvslt);
 int ermod_recpcal_solute_grid_clears();
 int ermod_recpcal_grid_timing();
+double ermod_recpcal_cache_megabytes();
 void ermod_recpcal_grid_time(int step, double seconds);
 void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, int ms1, int ms2, int ms3,
                                 int nummol, int numatm, const int* tagslt_host,
@@ -252,19 +253,26 @@ class Reciprocal {
     if (timing) ermod_recpcal_grid_time(0, timer.seconds());
 
     if (together) {
-      // ---- several slots at a time: as many as keep the work array
-      // in reciprocal space within a quarter of a gigabyte, in blocks
-      // of equal size
+      // ---- several slots at a time, in batches of equal size. A batch
+      // is as many slots as keep its grids, in real and in reciprocal
+      // space, within ERMOD_CACHE_MB megabytes (60 unless set), so
+      // that the device can hold them in its cache from one step to
+      // the next; without a limit, as many as keep the work array in
+      // reciprocal space within a quarter of a gigabyte.
+      // Measured on a GeForce RTX 4080 (a million grids of 48 x 48 x
+      // 48, 1000 a configuration), seconds for all steps with batches
+      // of 500, 250, 143, 71 and 36 slots: 14.4, 13.7, 12.1, 8.9, 10.5
+      // (the two transforms alone: 8.5, 8.5, 6.1, 3.4, 3.4; with small
+      // batches the steps that go to the host and back for every
+      // batch take longer). The values are the same.
       const std::size_t nhalf = static_cast<std::size_t>(ms_[0] / 2 + 1) * ms_[1] * ms_[2];
-      // TRIAL (ERMOD_GRID_BATCH_MB): another size than 256 MB, to see
-      // whether smaller batches, which the device can keep in its
-      // cache from one step to the next, are made faster
-      static const std::size_t batch_mb = [] {
-        const char* env = std::getenv("ERMOD_GRID_BATCH_MB");
-        const long v = (env != nullptr) ? std::atol(env) : 0;
-        return static_cast<std::size_t>(v > 0 ? v : 256);
-      }();
-      const std::size_t fit = (batch_mb << 20) / (nhalf * sizeof(complex_t));
+      const std::size_t nreal = static_cast<std::size_t>(ms_[0]) * ms_[1] * ms_[2];
+      const double cache_mb = ermod_recpcal_cache_megabytes();
+      const std::size_t fit =
+          (cache_mb > 0)
+              ? static_cast<std::size_t>(cache_mb * 1048576.0 /
+                                         static_cast<double>(nhalf * sizeof(complex_t) + nreal * sizeof(real_t)))
+              : (std::size_t(256) << 20) / (nhalf * sizeof(complex_t));
       const int nmax = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(fit, maxdst)));
       const int nblock = (maxdst + nmax - 1) / nmax;
       const int block = (maxdst + nblock - 1) / nblock;
