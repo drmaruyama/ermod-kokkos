@@ -382,16 +382,15 @@ the small molecule and 1.0 for the protein.
 | Solute | a | b | c | Fine mesh, merged by two |
 |---|---|---|---|---|
 | mobley_2518989 | +0.01 | +0.00 | -0.01 | -0.01 |
-| protein of 272 sites | +0.12 | -0.02 | | +0.01 |
+| protein of 272 sites | +0.12 | -0.02 | -0.04 | +0.01 |
 
 - For the small molecule the meshes agree within 0.02. (For another,
   mobley_3053621, a, b and c agreed within 0.004; the fine mesh was
   not run.)
 - With a, whose bins are 0.2 wide from 0.3 on, the free energy of the
   protein comes out 0.12 too high. b and c, with narrower bins up to
-  1.25 and 1.1, do not show that: b is 0.02 from the fine mesh, and c,
-  which was not run together with the fine mesh for the protein, came
-  out 0.02 below b.
+  1.25 and 1.1, do not show that: they are 0.02 and 0.04 from the fine
+  mesh.
 - b has a fifth of the elements of the correlation matrix of the fine
   mesh (the files `corref` grow with the square of the number of
   bins), a seventh with the wider range.
