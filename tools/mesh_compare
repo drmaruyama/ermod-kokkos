@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 
-# Compares energy meshes (&hist of parameters_er) on one system: the same
-# configurations and, with a fixed seed, the same insertions for every mesh,
-# so that the differences of the free energy are those of the meshes.
+# Makes the directories for a comparison of energy meshes (&hist of
+# parameters_er) on one system: the same configurations and, with the same
+# seed, the same insertions for every mesh, so that the differences of the
+# free energy are those of the meshes.
 #
 #   mesh_compare [options] DIR
 #
 # DIR holds soln/, refs/ and parameters_fe as gen_input leaves them.  For
 # every mesh a directory OUT/<mesh>/ gets soln/ and refs/ with links to the
-# input files of DIR and a parameters_er with that mesh and the seed; erdst
-# runs in both, pyslvfe in OUT/<mesh>/, and a table of the results is
-# printed.  See "The energy mesh" in README.md.
+# input files of DIR and a parameters_er with that mesh and the seed, and a
+# parameters_fe with pickgr = 1 and numprm = 2.  Nothing is run: erdst in
+# OUT/<mesh>/soln and OUT/<mesh>/refs and pyslvfe in OUT/<mesh> are left to
+# the user.  See "The energy mesh" in README.md.
 
 import argparse
 import os
 import re
-import shlex
-import subprocess
 import sys
 
 # name: eclbin, ecfbin, ec0bin, finfac, ecfmns, ecdmax, pecore
@@ -31,30 +31,21 @@ MESHES = {
 # what erdst writes; not linked from DIR
 OUTPUTS = re.compile(r"^(engsln|engref|corref|corsln|slncor|aveuv|weight_soln|weight_refs|flceng|flcuv|engint)")
 
-parser = argparse.ArgumentParser(description="Compare energy meshes with the same configurations and insertions")
+parser = argparse.ArgumentParser(description="Make the directories to compare energy meshes with the same configurations and insertions")
 parser.add_argument("dir", help="directory with soln/, refs/ and parameters_fe")
 parser.add_argument("-o", "--out", default="mesh_compare",
                     help="directory of the runs, under DIR unless absolute (default: mesh_compare)")
 parser.add_argument("-m", "--meshes", default="fine,a,b,c",
-                    help="meshes to run, of %s (default: fine,a,b,c); the first is the reference" % ", ".join(MESHES))
+                    help="meshes, of %s (default: fine,a,b,c)" % ", ".join(MESHES))
 parser.add_argument("--iseed", type=int, default=123456789,
                     help="seed of the insertions, the same for every mesh (default: 123456789)")
-parser.add_argument("--seeds", default="",
-                    help="further seeds, separated by commas, for the reference mesh only: how far the seed alone moves the free energy")
 parser.add_argument("--ecdmin", type=float, default=-20.0, help="ecdmin of every mesh (default: -20; -50 for a protein)")
 parser.add_argument("--eccore", type=float, default=20.0, help="eccore of every mesh (default: 20; 30 for a protein)")
-parser.add_argument("--erdst", default="erdst", help='command of erdst, e.g. "mpirun -np 4 erdst" (default: erdst)')
-parser.add_argument("--slvfe", default="pyslvfe", help="command of pyslvfe (default: pyslvfe)")
-parser.add_argument("--stage", choices=["all", "prepare", "run", "collect"], default="all",
-                    help="prepare: write the directories only; run: erdst and pyslvfe where not done yet; "
-                         "collect: the table from the outputs present (default: all)")
-parser.add_argument("--name", default=None, help="name of the solute in the table (default: the name of DIR)")
 options = parser.parse_args()
 
 base = os.path.abspath(options.dir)
 out = options.out if os.path.isabs(options.out) else os.path.join(base, options.out)
 meshes = [m for m in options.meshes.split(",") if m]
-seeds = [int(s) for s in options.seeds.split(",") if s]
 
 def error(x):
     print("Error: " + x, file=sys.stderr)
@@ -153,106 +144,11 @@ def link_inputs(src, dest):
         if not os.path.lexists(d):
             os.symlink(os.path.realpath(os.path.join(src, f)), d)
 
-# the runs: (label, mesh, seed, directory of soln, directory of refs)
-ref = meshes[0]
-runs = []
 for m in meshes:
     md = os.path.join(out, m)
-    runs.append((m, m, options.iseed, os.path.join(md, "soln"), os.path.join(md, "refs")))
-for s in seeds:
-    md = os.path.join(out, ref)
-    runs.append(("%s, iseed %d" % (ref, s), ref, s, os.path.join(md, "soln"), os.path.join(md, "refs-%d" % s)))
-
-def prepare():
-    for label, mesh, seed, soln, refs in runs:
-        if not os.path.exists(os.path.join(soln, "parameters_er")):
-            link_inputs(os.path.join(base, "soln"), soln)
-            write(os.path.join(soln, "parameters_er"),
-                  parameters_er(os.path.join(base, "soln", "parameters_er"), mesh, options.iseed))
-        link_inputs(os.path.join(base, "refs"), refs)
-        write(os.path.join(refs, "parameters_er"),
-              parameters_er(os.path.join(base, "refs", "parameters_er"), mesh, seed))
-        write(os.path.join(os.path.dirname(soln), "parameters_fe"), parameters_fe(os.path.join(base, "parameters_fe")))
-        print("%-22s %5d bins a solvent species   %s" % (label, nbins(mesh), os.path.relpath(refs, base)))
-
-def command(cmd, cwd, logname):
-    log = os.path.join(cwd, logname)
-    with open(log, "wt") as fh:
-        r = subprocess.run(shlex.split(cmd), cwd=cwd, stdout=fh, stderr=subprocess.STDOUT)
-    if r.returncode != 0:
-        error("'%s' failed in %s; see %s" % (cmd, cwd, log))
-
-def slvfe_log(refs):
-    return os.path.join(os.path.dirname(refs), "slvfe-%s.log" % os.path.basename(refs))
-
-def run():
-    for label, mesh, seed, soln, refs in runs:
-        for d in [soln, refs]:
-            done = os.path.join(d, "erdst.done")
-            if os.path.exists(done):
-                continue
-            print("erdst in " + os.path.relpath(d, base), flush=True)
-            command(options.erdst, d, "erdst.log")
-            write(done, "")
-        md = os.path.dirname(refs)
-        print("pyslvfe for " + label, flush=True)
-        cmd = "%s -p parameters_fe --soln-dir soln --refs-dir %s" % (options.slvfe, os.path.basename(refs))
-        command(cmd, md, os.path.basename(slvfe_log(refs)))
-
-def read_slvfe(path):
-    # {group: (free energy, 95% error or None)} of the first table (the total)
-    res = {}
-    intable = False
-    for line in open(path):
-        if line.startswith(" group") and "solvation free energy" in line:
-            if res:
-                break
-            intable = True
-            continue
-        if intable:
-            w = line.split()
-            if len(w) in (3, 4) and w[0].isdigit():
-                res[int(w[0])] = (float(w[1]), float(w[2]) if len(w) == 4 else None)
-            elif res:
-                break
-    return res
-
-def collect():
-    table = {}
-    for label, mesh, seed, soln, refs in runs:
-        log = slvfe_log(refs)
-        if os.path.exists(log):
-            r = read_slvfe(log)
-            if 1 in r:
-                table[label] = r
-                continue
-        print("no result for %s (%s)" % (label, os.path.relpath(log, base)))
-    if ref not in table:
-        error("no result for the reference mesh '%s'" % ref)
-    f0, e0 = table[ref][1]
-    print()
-    print("free energy in kcal/mol, iseed = %d, bins as they are; difference from '%s'" % (options.iseed, ref))
-    for label, mesh, seed, soln, refs in runs:
-        if label in table:
-            f, e = table[label][1]
-            print("  %-22s %5d bins %12.5f  95%% error %s  %+8.3f" %
-                  (label, nbins(mesh), f, "%8.3f" % e if e is not None else "    -   ", f - f0))
-    if 2 in table[ref]:
-        print("  %-22s %5s      %12.5f  %19s  %+8.3f" % (ref + ", merged by two", "", table[ref][2][0], "", table[ref][2][0] - f0))
-    cols = [m for m in meshes[1:]]
-    cells = ["%+.2f" % (table[m][1][0] - f0) if m in table else "" for m in cols]
-    merged = "%+.2f" % (table[ref][2][0] - f0) if 2 in table[ref] else ""
-    name = options.name or os.path.basename(base)
-    print()
-    print("| Solute | " + " | ".join(cols) + " | Fine mesh, merged by two |")
-    print("|" + "---|" * (len(cols) + 2))
-    print("| %s | %s | %s |" % (name, " | ".join(cells), merged))
-
-if options.stage in ("all", "prepare"):
-    prepare()
-if options.stage in ("all", "run"):
-    if options.stage == "run" and not os.path.isdir(out):
-        error("%s is missing; run the stage 'prepare' first" % out)
-    run()
-if options.stage in ("all", "collect"):
-    collect()
+    for d in ["soln", "refs"]:
+        link_inputs(os.path.join(base, d), os.path.join(md, d))
+        write(os.path.join(md, d, "parameters_er"),
+              parameters_er(os.path.join(base, d, "parameters_er"), m, options.iseed))
+    write(os.path.join(md, "parameters_fe"), parameters_fe(os.path.join(base, "parameters_fe")))
+    print("%-6s %5d bins a solvent species   %s" % (m, nbins(m), md))
