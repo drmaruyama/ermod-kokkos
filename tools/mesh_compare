@@ -28,8 +28,9 @@ MESHES = {
     "ermod": (5.0e-2, 2.0e-3, 2.0e-4, 10.0, -0.20, 1.0e11, 200), # for bins merged by three
 }
 
-# what erdst writes; not linked from DIR
-OUTPUTS = re.compile(r"^(engsln|engref|corref|corsln|slncor|aveuv|weight_soln|weight_refs|flceng|flcuv|engint)")
+# what erdst writes; not linked from DIR.  flcuv.tt and progress.tt must
+# not exist when erdst starts
+OUTPUTS = re.compile(r"^(engsln|engref|corsln|corref|slfeng|aveuv|weight_soln|weight_refs|uvrange|flcuv|progress)\b")
 
 parser = argparse.ArgumentParser(description="Make the directories to compare energy meshes with the same configurations and insertions")
 parser.add_argument("dir", help="directory with soln/, refs/ and parameters_fe")
@@ -138,9 +139,14 @@ def write(path, text):
 def link_inputs(src, dest):
     os.makedirs(dest, exist_ok=True)
     for f in sorted(os.listdir(src)):
-        if f == "parameters_er" or OUTPUTS.match(f) or f == os.path.basename(out):
-            continue
         d = os.path.join(dest, f)
+        if OUTPUTS.match(f):
+            # a link an earlier version of this script made
+            if os.path.islink(d):
+                os.remove(d)
+            continue
+        if f == "parameters_er":
+            continue
         if not os.path.lexists(d):
             os.symlink(os.path.realpath(os.path.join(src, f)), d)
 
