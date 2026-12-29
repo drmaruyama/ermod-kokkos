@@ -376,21 +376,24 @@ the same insertions (the same `iseed`) and the bins as they are
 The table has their free energy minus that of the fine mesh, in
 kcal/mol. The small molecule is one of the FreeSolv set in 3000 water
 molecules; the protein is the example under "Performance", with the
-range to -50 and 30 for every mesh. The error pyslvfe gives is 0.4 for
-the small molecule and 1.0 for the protein.
+range to -50 and 30 for every mesh and 300 logarithmic bins in the
+fine one (2460 bins, the mesh of the paper on ERmod-OpenACC). The
+error pyslvfe gives is 0.4 for the small molecule and 1.0 for the
+protein. The value of a for the protein is from an earlier set of
+runs on another device, in which b came out at -0.02.
 
 | Solute | a | b | c | Fine mesh, merged by two |
 |---|---|---|---|---|
 | mobley_2518989 | +0.01 | +0.00 | -0.01 | -0.01 |
-| protein of 272 sites | +0.12 | -0.02 | -0.04 | +0.01 |
+| protein of 272 sites | (+0.12) | +0.00 | -0.02 | +0.03 |
 
 - For the small molecule the meshes agree within 0.02. (For another,
   mobley_3053621, a, b and c agreed within 0.004; the fine mesh was
   not run.)
 - With a, whose bins are 0.2 wide from 0.3 on, the free energy of the
   protein comes out 0.12 too high. b and c, with narrower bins up to
-  1.25 and 1.1, do not show that: they are 0.02 and 0.04 from the fine
-  mesh.
+  1.25 and 1.1, do not show that: b agrees with the fine mesh within
+  0.01 and c within 0.02.
 - b has a fifth of the elements of the correlation matrix of the fine
   mesh (the files `corref` grow with the square of the number of
   bins), a seventh with the wider range.
@@ -409,9 +412,11 @@ the small molecule and 1.0 for the protein.
 - The time: for the small molecule, on a GeForce RTX 4080 SUPER, the run of
   the reference solvent (a million insertions) took 42.0 s with the
   fine mesh and 36.9 s with b, the difference being the accumulation
-  and the correlation matrix. On an AMD MI300A the run of the
-  reference solvent for the protein took 93 s with 2460 bins and 86 s
-  with 885. pyslvfe takes 3 s with 1560 bins.
+  and the correlation matrix. For the protein (two million
+  insertions, with `ERMOD_SITE_LIST`) it took 118 s with 2460 bins and
+  97 s with 885 on the same GPU, 25 s and 19 s against 17 s and 6 s
+  for these two steps, and 93 s and 86 s on an AMD MI300A. pyslvfe
+  takes 3 s with 1560 bins.
 - No solute with a net charge and no solvent with ions was part of the
   comparison. Where the mesh is in doubt, run the system with the fine
   mesh too (`tools/mesh_compare`) and compare.
@@ -551,7 +556,8 @@ first process therefore reads the configurations ahead, at most two
 for every process, while the calculation goes on with those read
 before. The results are the same. For the 10000 configurations of the
 example under "Performance" it took a solution run from 19.3 s to
-11.8 s, and the reference solvent from 108 s to 100 s.
+11.8 s, and the reference solvent from 108 s to 100 s (as measured
+when it was introduced).
 
 On a CPU, where every core has a process of its own to run, it is off.
 `ERMOD_READ_AHEAD=1` and `ERMOD_READ_AHEAD=0` ask for it or against
@@ -569,24 +575,28 @@ PME on a grid of 42 x 42 x 42, the mesh of "The energy mesh" above with
 the range to -50 and 30 (885 bins), single precision, one process on
 one GPU:
 
-| Run | NVIDIA GPU | AMD MI300A |
+| Run | GeForce RTX 4080 SUPER | AMD MI300A |
 |---|---|---|
-| solution | 11.8 s | 17 s |
-| reference solvent, 200 insertions a configuration, with `ERMOD_SITE_LIST` | 100 s | 72 s |
+| solution | 11.5 s | 17 s |
+| reference solvent, 200 insertions a configuration, with `ERMOD_SITE_LIST` | 97 s | 72 s |
 
-The first three points are about the NVIDIA GPU.
+The first three points are about the NVIDIA GPU. With the mesh of 2460
+bins of the paper on ERmod-OpenACC, which reports about 2450 s for
+this run of the reference solvent on the same kind of GPU (read off
+its Figure 5), the run takes 118 s, and 127 s without
+`ERMOD_SITE_LIST`.
 
-- Of the 11.8 s, 3.4 s go into what is made once per configuration
+- Of the 11.5 s, 3.4 s go into what is made once per configuration
   for reciprocal space (Green's function for the cell of the
   configuration and the spline weights of the solvent, both on the
-  host), 2.0 s into the potential grid of the solute, 1.9 s into the
-  real-space part, 1.9 s into the self-energy of the solute (host),
+  host), 1.9 s into the potential grid of the solute, 1.9 s into the
+  real-space part, 1.7 s into the self-energy of the solute (host),
   0.8 s into the histograms and 0.6 s into the start of Kokkos and
   CUDA, which is the same for a run of any length.
-- Of the 100 s, 24 s are the real-space part (33 s without
+- Of the 97 s, 24 s are the real-space part (33 s without
   `ERMOD_SITE_LIST`; see "The list of sites on a GPU"), 20 s the
-  reciprocal-space energies, 19 s the potential grids of the solute,
-  18 s the histograms, 6 s the correlation matrix and 5 s the transfer
+  reciprocal-space energies, 16 s the potential grids of the solute,
+  17 s the histograms, 6 s the correlation matrix and 5 s the transfer
   of the energies to the host.
 - The configurations are read ahead by a second thread (see "Reading
   ahead"); read between the steps of the calculation they add 7.5 s
