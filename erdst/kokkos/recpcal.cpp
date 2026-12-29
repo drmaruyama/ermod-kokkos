@@ -538,6 +538,22 @@ EnergyTimes& energy_times() {
   return t;
 }
 bool grid_timing();
+
+// TRIAL (ERMOD_GATHER_BLOCKS = n): the energies are taken from the
+// woven grids n blocks of 16 slots at a time, one kernel after the
+// other, instead of all blocks of the frame in one kernel. A block of
+// a 48 x 48 x 48 grid is 7 MB, the 63 blocks of 1000 insertions 446 MB;
+// the threads of one kernel read all over what the kernel covers.
+// Every thread does what it did, so the values are the same.
+// 0 or unset: all blocks in one kernel.
+int gather_blocks() {
+  static const int n = [] {
+    const char* env = std::getenv("ERMOD_GATHER_BLOCKS");
+    const int v = (env != nullptr) ? std::atoi(env) : 0;
+    return v > 0 ? v : 0;
+  }();
+  return n;
+}
 WovenGrids& woven_grids() {
   static WovenGrids w;
   return w;
@@ -591,9 +607,13 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
   }
 
   // one thread per (block of slots, solvent molecule), each the only
-  // writer of its uvengy elements
+  // writer of its uvengy elements; in one kernel, or (trial) a few
+  // blocks per kernel
+  const int blocks_at_once = (gather_blocks() > 0 && gather_blocks() < nblock) ? gather_blocks() : nblock;
+  for (int first_block = 0; first_block < nblock; first_block += blocks_at_once) {
+  const int end_block = (first_block + blocks_at_once < nblock) ? first_block + blocks_at_once : nblock;
   Kokkos::parallel_for(
-      label, Range(0, nblock * slvmax),
+      label, Range(first_block * slvmax, end_block * slvmax),
       KOKKOS_LAMBDA(const int idx) {
         const int blk = idx / slvmax;
         const int k = idx - blk * slvmax;
@@ -630,6 +650,7 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
           uvengy(k, cnt) = uvengy(k, cnt) + pairep[b];
         }
       });
+  }
   if (timing) {
     Kokkos::fence(label);
     EnergyTimes& t = energy_times();
@@ -829,6 +850,8 @@ void grid_times_print() {
                  "\nReciprocal-space energies from woven grids (ERMOD_GRID_TIMING): %ld calls, %.0f grids,\n"
                  "   %.0f solvent molecules a call; seconds\n",
                  e.calls, e.slots, e.molecules / static_cast<double>(e.calls));
+    if (gather_blocks() > 0)
+      std::fprintf(stderr, "   (ERMOD_GATHER_BLOCKS: %d blocks of %d grids per kernel)\n", gather_blocks(), woven_width);
     std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "grids woven", e.weave, total > 0 ? 100.0 * e.weave / total : 0.0);
     std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "energies of the solvent molecules", e.gather,
                  total > 0 ? 100.0 * e.gather / total : 0.0);
