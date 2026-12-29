@@ -36,6 +36,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     spline order known to the compiler for orders 2 to 8; six times
     faster with order 4. On a GPU this part, done on the host, was half
     of the time of the potential grids of the solute.
+    For orders 5 to 7, which GCC left as scalar instructions, the
+    weights are worked out a vector register of offsets at a time; with
+    order 6, the default of most MD programs, the spline weights of the
+    solvent were a third of a solution run on a GPU. Same values.
 * Performance, on a CPU (Kokkos Serial; the values are the same unless
   noted). With these a run on one core takes about a third of the time
   of ERmod 1.0.5; see "Performance" in README.md.

@@ -20,6 +20,7 @@
 #include "host_isa.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <vector>
 
@@ -110,6 +111,45 @@ inline void site_splines_block(const int order, const real_t invcl[9], const int
   }
 }
 
+// BSpline::values_fixed for "count" offsets. Left to the compiler, the
+// loop over values_fixed becomes vector instructions with Clang, and
+// with GCC for orders 2 to 4 and 8 but not for 5 to 7; with order 6,
+// which most MD programs have by default, the spline weights of the
+// solvent were a third of a solution run on a GPU. For those orders
+// and GCC the offsets are taken a vector register full at a time, one
+// offset per lane: the operations of values_fixed in its order in
+// every lane, hence its values.
+template <int Order>
+ERMOD_ALWAYS_INLINE void spline_values(const real_t* u, const std::size_t count, real_t* values) {
+  std::size_t q = 0;
+#if defined(__GNUC__) && !defined(__clang__)
+  if (Order >= 5 && Order <= 7) {
+    constexpr int width = 64 / static_cast<int>(sizeof(real_t));
+    typedef real_t lanes __attribute__((vector_size(64)));
+    for (; q + width <= count; q += width) {
+      lanes uu;
+      std::memcpy(&uu, u + q, sizeof(lanes));
+      lanes data[Order];
+      for (int k = 0; k < Order; ++k) data[k] = uu - uu;
+      data[1] = uu;
+      data[0] = real_t(1) - uu;
+      for (int k = 3; k <= Order; ++k) {
+        const real_t div = real_t(1) / static_cast<real_t>(k - 1);
+        data[k - 1] = div * uu * data[k - 2];
+        for (int l = 1; l <= k - 2; ++l)
+          data[k - l - 1] = div * ((uu + static_cast<real_t>(l)) * data[k - l - 2] +
+                                   (static_cast<real_t>(k - l) - uu) * data[k - l - 1]);
+        data[0] = div * (real_t(1) - uu) * data[0];
+      }
+      real_t* const out = values + q * static_cast<std::size_t>(Order);
+      for (int b = 0; b < width; ++b)
+        for (int k = 0; k < Order; ++k) out[b * Order + k] = data[Order - 1 - k][b];
+    }
+  }
+#endif
+  for (; q < count; ++q) BSpline::values_fixed<Order>(u[q], values + q * static_cast<std::size_t>(Order));
+}
+
 // The same for an order the compiler knows, as a body that the
 // functions below are compiled around (host_isa.hpp).
 template <int Order>
@@ -147,7 +187,7 @@ ERMOD_ALWAYS_INLINE void site_splines_body(const real_t invcl[9], const int ms[3
       gs[q] = rci;
       u[q] = u[q] - static_cast<real_t>(rci);
     }
-    for (std::size_t q = 0; q < 3 * count; ++q) BSpline::values_fixed<Order>(u[q], ws + q * static_cast<std::size_t>(Order));
+    spline_values<Order>(u, 3 * count, ws);
   }
 }
 
