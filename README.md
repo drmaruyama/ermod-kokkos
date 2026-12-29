@@ -4,9 +4,9 @@ ERmod (Energy Representation Module) calculates solvation free energies
 by the energy representation method. This repository holds its program
 `erdst`, which computes the energy distribution functions from
 molecular-dynamics trajectories, written in C++ with
-[Kokkos](https://kokkos.org): one source runs on NVIDIA GPUs and on
-CPUs (one MPI process per core), has been built for AMD GPUs, and
-should run on the other devices Kokkos supports.
+[Kokkos](https://kokkos.org): one source runs on NVIDIA GPUs, on AMD
+GPUs and on CPUs (one MPI process per core), and should run on the
+other devices Kokkos supports.
 
 The solvation free energy is obtained from the output of `erdst` with
 [pyslvfe](https://github.com/drmaruyama/pyslvfe). For the method, the
@@ -35,7 +35,7 @@ results.
   versions this program was developed with
 - For NVIDIA GPUs: the CUDA toolkit, 12.2 or later (cuFFT comes with it)
 - For AMD GPUs: ROCm, with its compilers (`amdclang`, `amdclang++`)
-  and its FFT library
+  and hipFFT (run with ROCm 7.2.0)
 - For CPUs: FFTW 3, with both its single- and its double-precision
   library (`libfftw3f`, `libfftw3`)
 - MPI with its C++ compiler wrapper, to run several processes (one per
@@ -80,15 +80,20 @@ cmake -B build-hip \
   -DCMAKE_CXX_COMPILER=amdclang++ \
   -DKokkos_ENABLE_HIP=ON \
   -DKokkos_ENABLE_SERIAL=ON \
-  -DKokkos_ARCH_AMD_GFX90A=ON \
+  -DKokkos_ARCH_NATIVE=ON \
+  -DKokkos_ARCH_AMD_GFX942_APU=ON \
   -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-hip
 cmake --build build-hip -j
 cmake --install build-hip
 ```
 
-`Kokkos_ARCH_AMD_GFX90A` names the kind of GPU, here the MI200 series
-(`Kokkos_ARCH_AMD_GFX942` for the MI300 series; the Kokkos
-documentation lists the names).
+These are the options of the build that was run, on an MI300A.
+`Kokkos_ARCH_AMD_GFX942_APU` names that kind of GPU, on which the host
+and the device share their memory; a program built with it has to be
+run with `HSA_XNACK=1` in its environment (see "Running"). For other
+GPUs name theirs instead (`Kokkos_ARCH_AMD_GFX942` for the MI300X,
+`Kokkos_ARCH_AMD_GFX90A` for the MI200 series; the Kokkos
+documentation lists the names); builds for those have not been tried.
 
 For CPUs:
 
@@ -138,13 +143,14 @@ cmake --build build-cuda -j
 cmake --install build-cuda
 ```
 
-For AMD GPUs (uses the FFT library of ROCm; `ROCM_PATH` is the
-directory ROCm is installed in, usually set with its module):
+For AMD GPUs (uses hipFFT of ROCm; `ROCM_PATH` is the directory ROCm
+is installed in, usually set with its module):
 
 ```
 cmake -B build-hip \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=amdclang++ \
+  -DKokkosFFT_ENABLE_HIPFFT=ON \
   -DCMAKE_PREFIX_PATH="$HOME/opt/kokkos-hip;$ROCM_PATH" \
   -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-fft-hip
 cmake --build build-hip -j
@@ -301,6 +307,9 @@ mpirun -np 8 erdst         # eight processes
 - On GPUs, start as many processes as there are GPUs to be used. Each
   process takes the GPU numbered by its rank within its node,
   wrapping around when a node has more processes than GPUs.
+- On an AMD GPU whose memory is shared with the host (MI300A; Kokkos
+  built with `Kokkos_ARCH_AMD_GFX942_APU`), set `HSA_XNACK=1` for the
+  run: `HSA_XNACK=1 erdst`.
 - On CPUs, start as many processes as there are cores to be used.
   Each process computes on one core; there are no threads.
 - Several processes need a build with MPI ("Building with MPI"
@@ -350,12 +359,29 @@ sites in water; the example under "Performance"):
 ```
 
 It gives 885 bins for a solvent species, against 2460 with the values
-ERmod recommends for proteins. With `pickgr = 1` the free energy was
--243.97 kcal/mol; a mesh with bins half as wide around zero and a
-finer logarithmic part (1735 bins) gave -244.00, both with a
-statistical error of 1.2, and merging the bins by two moved it by
-0.02. Merging by three moved it by 0.17, so that this mesh should not
-be made coarser.
+ERmod recommends for proteins. Three meshes were compared on that
+system, with the same configurations and the same insertions (pyslvfe
+with `functional = 'mpyhnc'` and `slfslt = 'not'`; the error it gives
+is 1.0 kcal/mol for all of them):
+
+| `&hist` | Bins | Free energy, bins as they are | Merged by two, change |
+|---|---|---|---|
+| ERmod, for proteins | 2460 | -261.91 | +0.01 |
+| the one above | 885 | -261.93 | -0.02 |
+| `parameters_er.example` with `ecdmin = -50` | 789 | -261.79 | -0.17 |
+
+- The 885 bins are within 0.02 kcal/mol of the 2460 as they are, and
+  within 0.04 of the 2460 merged by three, which is how ERmod uses
+  them.
+- The mesh for small molecules is 0.12 off, the same way in every one
+  of the ten blocks, and pyslvfe warns of its mesh error. It differs
+  from the one above mostly between 0.3 and 1.25 kcal/mol on either
+  side of zero, where its bins are 0.2 wide instead of 0.05. So the
+  mesh above should not be made coarser for a protein.
+- For comparison: with another seed for the insertions (two million
+  of them) the 885 bins gave -262.03, 0.10 lower. The error pyslvfe
+  gives comes from the blocks of the solution and does not contain
+  that.
 
 - With `pickgr = 1`, let pyslvfe judge the mesh from the bins merged
   by two only: `numprm = 2`. With its default of up to five it
@@ -465,9 +491,11 @@ what a GPU does fastest.
   | Solute, in water | Run | Real-space part, without / with | Memory of the lists, without / with |
   |---|---|---|---|
   | 272 sites (Trp-cage), 10000 molecules | reference solvent, 10000 frames of 200 insertions | 33 s / 24.5 s | 12 MB / 0.3 GB |
+  | the same, on an AMD MI300A | the same | 34 s / 20 s | |
   | 12 sites (benzene), 3000 molecules | reference solvent, 100 frames | 0.005 s / 0.005 s | |
 
-  In the first line the energies themselves take 6.7 s with the list
+  The lines without a device are of an NVIDIA GPU. In the first line
+  the energies themselves take 6.7 s with the list
   instead of 28.8 s, and making the list and adding up over it 13.5 s.
   So it is worth setting for a large solute in the reference solvent
   when the device has the memory to spare, and makes no difference
@@ -505,12 +533,14 @@ A solute of 272 sites (Trp-cage) in 10000 water molecules, 10000
 configurations each of the solution and of the reference solvent,
 PME on a grid of 42 x 42 x 42, the energy mesh for a protein of "The
 energy mesh" above (885 bins), single precision, one process on one
-NVIDIA GPU:
+GPU:
 
-| Run | Wall-clock time |
-|---|---|
-| solution | 11.8 s |
-| reference solvent, 200 insertions a configuration, with `ERMOD_SITE_LIST` | 100 s |
+| Run | NVIDIA GPU | AMD MI300A |
+|---|---|---|
+| solution | 11.8 s | 17 s |
+| reference solvent, 200 insertions a configuration, with `ERMOD_SITE_LIST` | 100 s | 72 s |
+
+The first three points are about the NVIDIA GPU.
 
 - Of the 11.8 s, 3.4 s go into what is made once per configuration
   for reciprocal space (Green's function for the cell of the
@@ -527,6 +557,13 @@ NVIDIA GPU:
 - The configurations are read ahead by a second thread (see "Reading
   ahead"); read between the steps of the calculation they add 7.5 s
   to either run.
+- On the MI300A, of the 72 s, 20 s are the real-space part (34 s
+  without `ERMOD_SITE_LIST`), 15 s the potential grids of the solute,
+  12 s the reciprocal-space energies, 12 s the histograms and 3 s the
+  correlation matrix; the energies need not be brought to the host,
+  which shares its memory with the device. In the solution run the
+  potential grid of the solute takes 5.8 s there (2.0 s on the NVIDIA
+  GPU), which has not been looked into yet.
 - The parts of the calculation that run on the host are compiled for
   AVX2 and AVX-512 as well and use what the processor has, whatever
   the program was built for; the first line of the output names it
@@ -576,7 +613,11 @@ have not been repeated since.
 ## Reproducibility
 
 A run repeated with the same executable on the same kind of device
-gives the same output, to the last digit. The last digits depend on:
+gives the same output, to the last digit. For the reference solvent
+this needs a seed for the random insertions in `parameters_er`
+(`iseed`, not zero); without one every run draws a seed of its own.
+Runs on two machines can be compared only with the same seed and the
+same number of processes. The last digits depend on:
 
 - the device: a GPU and a CPU add in different orders;
 - the instructions the program is built for: with a fused multiply-add
@@ -621,10 +662,15 @@ MPI. On the same input, the results agree with those of the Fortran
 program this one was written from, up to the last digits (see
 "Reproducibility"). Double precision, several GPUs with MPI, PPPM and
 bare Coulomb interaction have been run only in the tests of this
-repository, not on real systems. For AMD GPUs (Kokkos HIP, with the
-compilers of ROCm) the program has been built; its results and its
-speed there have not been checked yet. Other devices, and processors
-other than x86-64, have not been tried.
+repository, not on real systems.
+
+AMD GPU (Kokkos HIP): run on an MI300A with ROCm 7.2.0, a single
+process, on the example under "Performance" (PME, single precision).
+With the same seed for the insertions the solvation free energy agrees
+with that from the NVIDIA GPU within 0.0004 kcal/mol, block by block
+within 0.001, and the average solute-solvent energy within 0.0001.
+Nothing else has been run there. Other devices, and processors other
+than x86-64, have not been tried.
 
 The `extensions/` variants of ERmod have not been carried over.
 

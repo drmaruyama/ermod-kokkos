@@ -5,9 +5,9 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
 
 * New features:
     * erdst is written in C++; its kernels run in Kokkos. One source
-    serves NVIDIA GPUs (Kokkos CUDA) and CPUs (Kokkos Serial, one MPI
-    process per core), and has been built for AMD GPUs (Kokkos HIP). No
-    Fortran compiler is needed.
+    serves NVIDIA GPUs (Kokkos CUDA), AMD GPUs (Kokkos HIP) and CPUs
+    (Kokkos Serial, one MPI process per core). No Fortran compiler is
+    needed.
     * The 3D FFT is done through Kokkos-FFT (cuFFT on NVIDIA GPUs, FFTW
     on CPUs).
     * Environment variable ERMOD_TIMING: erdst prints, at its end, the
