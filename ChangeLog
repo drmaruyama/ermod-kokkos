@@ -148,7 +148,7 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     taken from the potential grids a few blocks of 16 insertions per
     kernel, and the grids are made in batches of that size. For a
     million insertions into 3000 water molecules (grid 48 x 48 x 48,
-    order 6) on a GeForce RTX 4080: the energies 8.9 s in place of
+    order 6) on a GeForce RTX 4080 SUPER: the energies 8.9 s in place of
     28.9 s, the grids 8.9 s in place of 14.4 s, the run 42 s in place
     of 67 s. The values are the same.
     * The potential grids of the solute configurations (insertions) of

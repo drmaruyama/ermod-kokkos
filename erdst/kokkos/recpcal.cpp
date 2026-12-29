@@ -544,7 +544,7 @@ bool grid_timing();
 // slots at a time, one kernel after the other, and not all blocks of
 // the frame in one kernel: the threads of a kernel read all over the
 // blocks it covers, and the device waits for memory once these exceed
-// its cache. Measured on a GeForce RTX 4080 (a million insertions into
+// its cache. Measured on a GeForce RTX 4080 SUPER (a million insertions into
 // 3000 water molecules, grid 48 x 48 x 48, order 6, 63 blocks of 7 MB a
 // frame), seconds for the energies with 1, 2, 4, 8, 16 and all 63
 // blocks per kernel: 23.2, 12.1, 10.9, 8.9, 20.0, 28.9. With too few

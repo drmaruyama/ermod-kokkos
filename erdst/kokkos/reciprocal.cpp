@@ -261,7 +261,7 @@ class Reciprocal {
       // that the device can hold them in its cache from one step to
       // the next; without a limit, as many as keep the work array in
       // reciprocal space within a quarter of a gigabyte.
-      // Measured on a GeForce RTX 4080 (a million grids of 48 x 48 x
+      // Measured on a GeForce RTX 4080 SUPER (a million grids of 48 x 48 x
       // 48, 1000 a configuration), seconds for all steps with batches
       // of 500, 250, 143, 71 and 36 slots: 14.4, 13.7, 12.1, 8.9, 10.5
       // (the two transforms alone: 8.5, 8.5, 6.1, 3.4, 3.4; with small
