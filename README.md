@@ -340,53 +340,61 @@ the time of `erdst` and most of the time of the free-energy
 calculation; pyslvfe can merge neighbouring bins afterwards (`pickgr`,
 3 by default).
 
-The `&hist` of `parameters_er.example` has bins four to five times as
-wide as that of the example of ERmod, and is meant to be used without
-merging (`pickgr = 1` in `parameters_fe`): 639 bins for a solvent
-species instead of 2596, at the resolution the mesh of ERmod has when
-its bins are merged by three. It was chosen after tests on the
-FreeSolv set of small neutral molecules.
+The `&hist` of `parameters_er.example` is meant to be used without
+merging (`pickgr = 1` in `parameters_fe`). Its bins are 0.001 kcal/mol
+wide within 0.25 of zero, 0.025 from there to 1.25 and 0.05 beyond,
+down to -20.25 and up to 21.25, followed by 200 logarithmic bins up to
+1e6: 1560 bins for a solvent species (the example of ERmod has 2596).
+These are the widths ERmod recommends for proteins. A protein, a
+charged solute or ions in the solvent need a wider range (see `ecdmin`
+below); with `ecdmin = -50` and `eccore = 30` there are 2360 bins.
 
-For a protein the following was tried on one system (a solute of 272
-sites in water; the example under "Performance"):
+Coarser meshes were compared with this one, with the same
+configurations, the same insertions and the bins as they are (pyslvfe
+with `functional = 'mpyhnc'`):
 
-```
-&hist
-      eclbin = 2.0e-1, ecfbin = 5.0e-2, ec0bin = 2.0e-3, finfac = 5.0,
-      ecdmin = -50.0,  ecfmns = -1.0,   ecdcen = 0.0,    eccore = 30.0,
-      ecdmax = 1.0e6,  pecore = 200
-/
-```
+- a: 0.001 within 0.1 of zero, 0.01 to 0.3, 0.2 beyond (639 bins; the
+  `&hist` this example had before);
+- b: 0.002 within 0.25, 0.05 to 1.25, 0.2 beyond (685 bins):
+  `eclbin = 0.2, ecfbin = 0.05, ec0bin = 0.002, finfac = 5`, the rest
+  as in the example;
+- c: 0.001 within 0.1, 0.02 to 1.1, 0.2 beyond (695 bins).
 
-It gives 885 bins for a solvent species, against 2460 with the values
-ERmod recommends for proteins. Three meshes were compared on that
-system, with the same configurations and the same insertions (pyslvfe
-with `functional = 'mpyhnc'` and `slfslt = 'not'`; the error it gives
-is 1.0 kcal/mol for all of them):
+The table has their free energy minus that of the fine mesh, in
+kcal/mol. The two small molecules are of the FreeSolv set, the one
+with the strongest interaction with water and one of the largest, in
+3000 water molecules; the protein is the example under "Performance",
+with the range to -50 and 30 for every mesh. The error pyslvfe gives
+is 0.4 for the small molecules and 1.0 for the protein.
 
-| `&hist` | Bins | Free energy, bins as they are | Merged by two, change |
-|---|---|---|---|
-| ERmod, for proteins | 2460 | -261.91 | +0.01 |
-| the one above | 885 | -261.93 | -0.02 |
-| `parameters_er.example` with `ecdmin = -50` | 789 | -261.79 | -0.17 |
+| Solute | a | b | c | Fine mesh, merged by two |
+|---|---|---|---|---|
+| mobley_4587267 | +0.02 | +0.04 | -0.06 | +0.04 |
+| mobley_7754849 | +0.05 | -0.01 | -0.02 | -0.01 |
+| protein of 272 sites | +0.12 | -0.02 | | +0.01 |
 
-- The 885 bins are within 0.02 kcal/mol of the 2460 as they are, and
-  within 0.04 of the 2460 merged by three, which is how ERmod uses
-  them.
-- The mesh for small molecules is 0.12 off, the same way in every one
-  of the ten blocks, and pyslvfe warns of its mesh error. It differs
-  from the one above mostly between 0.3 and 1.25 kcal/mol on either
-  side of zero, where its bins are 0.2 wide instead of 0.05. So the
-  mesh above should not be made coarser for a protein.
+- With a, whose bins are 0.2 wide from 0.3 on, the free energy comes
+  out the higher the larger the solute. b stays within 0.04. Where the
+  size of the correlation matrix matters (the files `corref` grow with
+  the square of the number of bins), b is the one to take: a fifth of
+  the elements, a seventh with the wider range (885 bins).
+- What merging the bins by two changes does not tell how good a mesh
+  is: c changed by 0.01 when merged and was 0.06 off.
+- The fine mesh itself moves by up to 0.04 when its bins are merged by
+  two, so that differences of that size between meshes are not the
+  error of one of them.
 - For comparison: with another seed for the insertions (two million
-  of them) the 885 bins gave -262.03, 0.10 lower. The error pyslvfe
-  gives comes from the blocks of the solution and does not contain
-  that.
+  of them) the free energy of the protein changed by 0.10. The error
+  pyslvfe gives comes from the blocks of the solution and does not
+  contain that.
+- The time is hardly a reason for a coarser mesh. On an AMD MI300A
+  the run of the reference solvent for the protein took 93 s with 2460
+  bins and 86 s with 885, and pyslvfe takes 3 s with the 1560 bins.
 
-- With `pickgr = 1`, let pyslvfe judge the mesh from the bins merged
-  by two only: `numprm = 2`. With its default of up to five it
-  compares with bins wider than the thermal energy, and warns of a
-  mesh error that is not one of the mesh in use. (This is for
+- With `pickgr = 1`, let pyslvfe compare with the bins merged by two
+  only: `numprm = 2`. With its default of up to five it compares with
+  bins wider than the thermal energy, and warns of a mesh error that
+  is not one of the mesh in use. (This is for
   `infchk = "not"`, the default of pyslvfe and of `slvfe`. With
   `infchk = "yes"` the first four results are for the bins as they
   are, and the bins merged by two are the fifth: `numprm = 5`.)
@@ -531,9 +539,9 @@ gives the time the second thread took.
 
 A solute of 272 sites (Trp-cage) in 10000 water molecules, 10000
 configurations each of the solution and of the reference solvent,
-PME on a grid of 42 x 42 x 42, the energy mesh for a protein of "The
-energy mesh" above (885 bins), single precision, one process on one
-GPU:
+PME on a grid of 42 x 42 x 42, mesh b of "The energy mesh" above with
+the range to -50 and 30 (885 bins), single precision, one process on
+one GPU:
 
 | Run | NVIDIA GPU | AMD MI300A |
 |---|---|---|
