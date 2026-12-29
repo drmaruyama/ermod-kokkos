@@ -380,7 +380,9 @@ range to -50 and 30 for every mesh and 300 logarithmic bins in the
 fine one (2460 bins, the mesh of the paper on ERmod-OpenACC). The
 error pyslvfe gives is 0.4 for the small molecule and 1.0 for the
 protein. The value of a for the protein is from an earlier set of
-runs on another device, in which b came out at -0.02.
+runs, in which b came out at -0.02. On an AMD MI300A the fine mesh
+and b differ by 0.00 as well (-262.02741 and -262.02636), and the two
+devices by less than 0.001.
 
 | Solute | a | b | c | Fine mesh, merged by two |
 |---|---|---|---|---|
@@ -415,7 +417,8 @@ runs on another device, in which b came out at -0.02.
   and the correlation matrix. For the protein (two million
   insertions, with `ERMOD_SITE_LIST`) it took 118 s with 2460 bins and
   97 s with 885 on the same GPU, 25 s and 19 s against 17 s and 6 s
-  for these two steps, and 93 s and 86 s on an AMD MI300A. pyslvfe
+  for these two steps. On an AMD MI300A it took 83 s with 2460 bins
+  and 72 s with 885 (94 s and 86 s without `ERMOD_SITE_LIST`). pyslvfe
   takes 3 s with 1560 bins.
 - No solute with a net charge and no solvent with ions was part of the
   comparison. Where the mesh is in doubt, run the system with the fine
