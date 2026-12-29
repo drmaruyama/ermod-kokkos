@@ -523,6 +523,21 @@ constexpr int woven_width = 16;
 struct WovenGrids {
   ermod::DeviceView<real_t*****> grids;  // (woven_width, ms1, ms2, ms3, blocks)
 };
+
+// Where the time of the woven form goes, with ERMOD_GRID_TIMING (see
+// GridTimes below): the weaving, and the energies taken from the
+// woven grids. Only then does the first kernel wait for the device
+// before the second one starts.
+struct EnergyTimes {
+  double weave = 0, gather = 0;
+  long calls = 0;
+  double slots = 0, molecules = 0;
+};
+EnergyTimes& energy_times() {
+  static EnergyTimes t;
+  return t;
+}
+bool grid_timing();
 WovenGrids& woven_grids() {
   static WovenGrids w;
   return w;
@@ -551,6 +566,8 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
         ms2, ms3, nblock);
   }
   const ermod::DeviceView<real_t*****> woven = W.grids;
+  const bool timing = grid_timing();
+  Kokkos::Timer timer;
 
   // one thread per grid point and block
   Kokkos::parallel_for(
@@ -567,6 +584,11 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
           woven(b, rc1, rc2, rc3, blk) = (cnt < maxdst) ? cnvslt(rc1, rc2, rc3, cnt) : real_t(0);
         }
       });
+  if (timing) {
+    Kokkos::fence("ermod::recpcal::weave");
+    energy_times().weave += timer.seconds();
+    timer.reset();
+  }
 
   // one thread per (block of slots, solvent molecule), each the only
   // writer of its uvengy elements
@@ -608,6 +630,14 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
           uvengy(k, cnt) = uvengy(k, cnt) + pairep[b];
         }
       });
+  if (timing) {
+    Kokkos::fence(label);
+    EnergyTimes& t = energy_times();
+    t.gather += timer.seconds();
+    ++t.calls;
+    t.slots += maxdst;
+    t.molecules += slvmax;
+  }
 }
 
 // Energy of the solvent sites in the potential grids. With many
@@ -791,6 +821,20 @@ void grid_times_print() {
     std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
   }
   v = SolventTimes();
+
+  EnergyTimes& e = energy_times();
+  if (grid_timing() && e.calls > 0) {
+    const double total = e.weave + e.gather;
+    std::fprintf(stderr,
+                 "\nReciprocal-space energies from woven grids (ERMOD_GRID_TIMING): %ld calls, %.0f grids,\n"
+                 "   %.0f solvent molecules a call; seconds\n",
+                 e.calls, e.slots, e.molecules / static_cast<double>(e.calls));
+    std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "grids woven", e.weave, total > 0 ? 100.0 * e.weave / total : 0.0);
+    std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "energies of the solvent molecules", e.gather,
+                 total > 0 ? 100.0 * e.gather / total : 0.0);
+    std::fprintf(stderr, "   %-38s %8.3f\n", "sum", total);
+  }
+  e = EnergyTimes();
 }
 
 }  // namespace

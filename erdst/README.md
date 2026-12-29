@@ -251,7 +251,9 @@ the rest), waiting for the device first, and prints the sums to
 standard error at the end of the run; and likewise what is made once
 per configuration of the trajectory: Green's function and the spline
 weights of the solvent, each on the host and on its way to the
-device. `ERMOD_CORR_TIMING` does the
+device; and the two kernels of the reciprocal-space energies of many
+insertions (the potential grids woven 16 at a time, and the energies
+taken from them). `ERMOD_CORR_TIMING` does the
 same for the update of the correlation matrix (lists on the host,
 lists to the device, table, additions) and prints the sizes that
 decide its work, `ERMOD_REAL_TIMING` for the real-space part
