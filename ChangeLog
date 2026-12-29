@@ -181,11 +181,14 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     (https://github.com/drmaruyama/pyslvfe).
 * Tools:
     * gen_input (AMBER, CHARMM, GENESIS, GROMACS, LAMMPS, NAMD) writes
-    an energy mesh whose bins are used as they are (0.001, 0.025 and
-    0.05 kcal/mol wide; see "The energy mesh" in README.md) and, into
-    parameters_fe, numprm=2 and pickgr=1. With the mesh of ERmod and
-    its bins merged by three the results differ. --original-mesh and
-    --original-fe give the mesh and the parameters_fe of before.
+    an energy mesh whose bins are used as they are (0.002, 0.05 and
+    0.2 kcal/mol wide, 685 bins a solvent species; see "The energy
+    mesh" in README.md) and, into parameters_fe, numprm=2 and pickgr=1.
+    With the mesh of ERmod and its bins merged by three the results
+    differ. --original-mesh and --original-fe give the mesh and the
+    parameters_fe of before; --fine-mesh gives a mesh of 1560 bins.
+    * tools/mesh_compare makes, for one system, a directory per energy
+    mesh with the same seed of the insertions, to compare meshes.
     * tools/GROMACS/gen_input_thnc is removed; gen_input does what it
     was for. (Its lines numprm=2 and pickgr=1 went to the terminal and
     never reached parameters_fe.)

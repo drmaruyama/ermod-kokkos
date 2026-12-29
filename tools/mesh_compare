@@ -21,9 +21,9 @@ import sys
 
 # name: eclbin, ecfbin, ec0bin, finfac, ecfmns, ecdmax, pecore
 MESHES = {
-    "fine": (5.0e-2, 2.5e-2, 1.0e-3, 10.0, -1.00, 1.0e6, 200),   # the default
+    "fine": (5.0e-2, 2.5e-2, 1.0e-3, 10.0, -1.00, 1.0e6, 200),   # --fine-mesh of gen_input
     "a":    (2.0e-1, 1.0e-2, 1.0e-3, 10.0, -0.20, 1.0e6, 200),
-    "b":    (2.0e-1, 5.0e-2, 2.0e-3,  5.0, -1.00, 1.0e6, 200),
+    "b":    (2.0e-1, 5.0e-2, 2.0e-3,  5.0, -1.00, 1.0e6, 200),   # the default
     "c":    (2.0e-1, 2.0e-2, 1.0e-3,  5.0, -1.00, 1.0e6, 200),
     "ermod": (5.0e-2, 2.0e-3, 2.0e-4, 10.0, -0.20, 1.0e11, 200), # for bins merged by three
 }

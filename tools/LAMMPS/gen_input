@@ -37,6 +37,10 @@ parser.add_argument("--original-mesh", dest = "original_mesh", action = "store_t
                   help = "Write the energy mesh of ERmod, made for bins merged by three (use with --original-fe), instead of the default one, made for bins used as they are",
                   default = False)
 
+parser.add_argument("--fine-mesh", dest = "fine_mesh", action = "store_true",
+                  help = "Write the fine energy mesh (bins of 0.001, 0.025 and 0.05 kcal/mol, 1560 a solvent species) instead of the default one (0.002, 0.05 and 0.2; 685)",
+                  default = False)
+
 parser.add_argument("--original-fe", dest = "original_fe", action = "store_true",
                   help = "Do not write numprm=2 and pickgr=1 to parameters_fe, so that slvfe merges the bins by three as in ERmod",
                   default = False)
@@ -367,13 +371,17 @@ def parse_log():
     
     # the energy mesh: by default one whose bins are used as they are
     # (pickgr=1 in parameters_fe); --original-mesh gives that of ERmod,
-    # whose bins are merged by three
+    # whose bins are merged by three, --fine-mesh one with narrower bins
     if options.original_mesh:
         hist = """      eclbin=5.0e-2, ecfbin=2.0e-3, ec0bin=2.0e-4, finfac=10.0e0,
       ecdmin=%f, ecfmns=-0.20e0, ecdcen=0.0e0, eccore=20.0e0,
       ecdmax=1.0e11, pecore=200"""
-    else:
+    elif options.fine_mesh:
         hist = """      eclbin=5.0e-2, ecfbin=2.5e-2, ec0bin=1.0e-3, finfac=10.0e0,
+      ecdmin=%f, ecfmns=-1.00e0, ecdcen=0.0e0, eccore=20.0e0,
+      ecdmax=1.0e6, pecore=200"""
+    else:
+        hist = """      eclbin=2.0e-1, ecfbin=5.0e-2, ec0bin=2.0e-3, finfac=5.0e0,
       ecdmin=%f, ecfmns=-1.00e0, ecdcen=0.0e0, eccore=20.0e0,
       ecdmax=1.0e6, pecore=200"""
     print("""/
