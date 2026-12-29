@@ -551,14 +551,26 @@ bool grid_timing();
 // blocks there are too few threads; with too many, too much memory.
 // Every thread does what it did, so the values are the same.
 //
-// The blocks of a kernel are kept within ERMOD_CACHE_MB megabytes
-// (60 unless set; 0: all blocks in one kernel), in groups of equal
-// size. The potential grids of the solute are made in batches within
-// the same size (kokkos/reciprocal.cpp), for the same reason.
+// The blocks of a kernel are kept within ERMOD_CACHE_MB megabytes, in
+// groups of equal size. The potential grids of the solute are made in
+// batches within the same size (kokkos/reciprocal.cpp), for the same
+// reason.
+// Unless set: 60 with Kokkos CUDA, where it was measured, and no limit
+// (0: all blocks in one kernel) elsewhere. On an AMD MI300A (Kokkos
+// HIP) 60 made the grids of 200 insertions a configuration half as
+// slow again, in two batches of 100 instead of one of 200 (21.6 s in
+// place of 14.4 s for 10000 configurations), and left the energies as
+// they were: there every batch has a cost of its own that outweighs
+// what the cache gains.
 double gather_megabytes() {
   static const double mb = [] {
+#if defined(KOKKOS_ENABLE_CUDA)
+    const double by_default = std::is_same_v<ermod::ExecSpace, Kokkos::Cuda> ? 60.0 : 0.0;
+#else
+    const double by_default = 0.0;
+#endif
     const char* env = std::getenv("ERMOD_CACHE_MB");
-    if (env == nullptr || env[0] == '\0') return 60.0;
+    if (env == nullptr || env[0] == '\0') return by_default;
     const double v = std::atof(env);
     return v > 0 ? v : 0.0;
   }();
