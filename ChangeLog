@@ -163,6 +163,18 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     * slvfe is not part of this repository. The free energy is
     calculated from the output of erdst with pyslvfe
     (https://github.com/drmaruyama/pyslvfe).
+* Tools:
+    * gen_input (AMBER, CHARMM, GENESIS, GROMACS, LAMMPS, NAMD) writes
+    an energy mesh whose bins are used as they are (0.001, 0.025 and
+    0.05 kcal/mol wide; see "The energy mesh" in README.md) and, into
+    parameters_fe, numprm=2 and pickgr=1. With the mesh of ERmod and
+    its bins merged by three the results differ. --original-mesh and
+    --original-fe give the mesh and the parameters_fe of before.
+    * tools/GROMACS/gen_input_thnc is removed; gen_input does what it
+    was for. (Its lines numprm=2 and pickgr=1 went to the terminal and
+    never reached parameters_fe.)
+    * tools/GENESIS/gen_structure_AMBER, _CHARMM and _GROMACS are
+    symbolic links to the scripts of those programs again.
 * Bug fixes (these change results):
     * Solution systems with several solute molecules: for every solute
     molecule but the last, the energy with the last solute molecule was

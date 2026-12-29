@@ -50,6 +50,14 @@ parser.add_argument("--minenergy", dest = "minenergy", type=float,
                   help = "Minimum energy in kcal/mol",
                   default = -20.0)
 
+parser.add_argument("--original-mesh", dest = "original_mesh", action = "store_true",
+                  help = "Write the energy mesh of ERmod, made for bins merged by three (use with --original-fe), instead of the default one, made for bins used as they are",
+                  default = False)
+
+parser.add_argument("--original-fe", dest = "original_fe", action = "store_true",
+                  help = "Do not write numprm=2 and pickgr=1 to parameters_fe, so that slvfe merges the bins by three as in ERmod",
+                  default = False)
+
 parser.add_argument("--maxins", dest = "maxins", type=int,
                   help = "Number of insertions for refs (default: 1000)",
                   default = 1000)
@@ -332,13 +340,22 @@ def parse_log():
                 else:
                     error("Unknown output type")
 
+        # the energy mesh: by default one whose bins are used as they are
+        # (pickgr=1 in parameters_fe); --original-mesh gives that of ERmod,
+        # whose bins are merged by three
+        if options.original_mesh:
+            hist = """      eclbin=5.0e-2, ecfbin=2.0e-3, ec0bin=2.0e-4, finfac=10.0e0,
+      ecdmin=%f, ecfmns=-0.20e0, ecdcen=0.0e0, eccore=20.0e0,
+      ecdmax=1.0e11, pecore=200"""
+        else:
+            hist = """      eclbin=5.0e-2, ecfbin=2.5e-2, ec0bin=1.0e-3, finfac=10.0e0,
+      ecdmin=%f, ecfmns=-1.00e0, ecdcen=0.0e0, eccore=20.0e0,
+      ecdmax=1.0e6, pecore=200"""
         print("""/
 &hist
-      eclbin=5.0e-2, ecfbin=2.0e-3, ec0bin=2.0e-4, finfac=10.0e0,
-      ecdmin=%f, ecfmns=-0.20e0, ecdcen=0.0e0, eccore=20.0e0,
-      ecdmax=1.0e11, pecore=200
+%s
 /
-""" % options.minenergy, file=ofh)
+""" % (hist % options.minenergy), file=ofh)
 
     if options.solute == None and options.pdb == None:
         # solution system
@@ -347,6 +364,11 @@ def parse_log():
         with open(feparamf, "wt") as fh:
             print("&fevars", file=fh)
             print("inptemp=%f" % temp, file=fh)
+            # the bins of the energy mesh are used as they are, and compared
+            # with those merged by two; --original-fe leaves the defaults of slvfe
+            if not options.original_fe:
+                print("numprm=2", file=fh)
+                print("pickgr=1", file=fh)
             print("/", file=fh)
 
     if total != 0 and freq != 0:

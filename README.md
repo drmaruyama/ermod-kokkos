@@ -323,8 +323,17 @@ mpirun -np 8 erdst         # eight processes
   (`vmdplugins/libexec`).
 
 `parameters_er.example` at the top of this repository is an example of
-the file `parameters_er`. The scripts in `tools/` write the other input
-files.
+the file `parameters_er`. The scripts in `tools/` write the input
+files. Their `gen_input` (one for every MD program) writes
+`parameters_er` and `parameters_fe` from the log of the simulation,
+with the energy mesh of "The energy mesh" below and, in
+`parameters_fe`, `numprm = 2` and `pickgr = 1`, which make pyslvfe use
+the bins of that mesh as they are. With `--original-mesh` and
+`--original-fe` it writes what the scripts of ERmod write: the mesh of
+ERmod, and a `parameters_fe` without the two lines, for bins merged by
+three. The two options belong together, and `--original-mesh` to both
+runs of `gen_input`, for the solution and for the reference solvent,
+which need the same mesh.
 
 The free energy is then calculated with pyslvfe, in the directory that
 holds the two directories of the `erdst` runs, `soln/` and `refs/`, and
@@ -340,8 +349,9 @@ the time of `erdst` and most of the time of the free-energy
 calculation; pyslvfe can merge neighbouring bins afterwards (`pickgr`,
 3 by default).
 
-The `&hist` of `parameters_er.example` is meant to be used without
-merging (`pickgr = 1` in `parameters_fe`). Its bins are 0.001 kcal/mol
+The `&hist` of `parameters_er.example`, which is also the one
+`gen_input` writes, is meant to be used without merging (`pickgr = 1`
+in `parameters_fe`). Its bins are 0.001 kcal/mol
 wide within 0.25 of zero, 0.025 from there to 1.25 and 0.05 beyond,
 down to -20.25 and up to 21.25, followed by 200 logarithmic bins up to
 1e6: 1560 bins for a solvent species (the example of ERmod has 2596).
