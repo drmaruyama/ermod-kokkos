@@ -32,6 +32,7 @@
 #include "ermod_kokkos.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -255,7 +256,15 @@ class Reciprocal {
       // in reciprocal space within a quarter of a gigabyte, in blocks
       // of equal size
       const std::size_t nhalf = static_cast<std::size_t>(ms_[0] / 2 + 1) * ms_[1] * ms_[2];
-      const std::size_t fit = (std::size_t(256) << 20) / (nhalf * sizeof(complex_t));
+      // TRIAL (ERMOD_GRID_BATCH_MB): another size than 256 MB, to see
+      // whether smaller batches, which the device can keep in its
+      // cache from one step to the next, are made faster
+      static const std::size_t batch_mb = [] {
+        const char* env = std::getenv("ERMOD_GRID_BATCH_MB");
+        const long v = (env != nullptr) ? std::atol(env) : 0;
+        return static_cast<std::size_t>(v > 0 ? v : 256);
+      }();
+      const std::size_t fit = (batch_mb << 20) / (nhalf * sizeof(complex_t));
       const int nmax = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(fit, maxdst)));
       const int nblock = (maxdst + nmax - 1) / nmax;
       const int block = (maxdst + nblock - 1) / nblock;

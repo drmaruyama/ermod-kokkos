@@ -532,6 +532,7 @@ struct EnergyTimes {
   double weave = 0, gather = 0;
   long calls = 0;
   double slots = 0, molecules = 0;
+  int blocks_per_kernel = 0, blocks = 0;  // of the last call
 };
 EnergyTimes& energy_times() {
   static EnergyTimes t;
@@ -539,20 +540,36 @@ EnergyTimes& energy_times() {
 }
 bool grid_timing();
 
-// TRIAL (ERMOD_GATHER_BLOCKS = n): the energies are taken from the
-// woven grids n blocks of 16 slots at a time, one kernel after the
-// other, instead of all blocks of the frame in one kernel. A block of
-// a 48 x 48 x 48 grid is 7 MB, the 63 blocks of 1000 insertions 446 MB;
-// the threads of one kernel read all over what the kernel covers.
+// The energies are taken from the woven grids a few blocks of 16
+// slots at a time, one kernel after the other, and not all blocks of
+// the frame in one kernel: the threads of a kernel read all over the
+// blocks it covers, and the device waits for memory once these exceed
+// its cache. Measured on a GeForce RTX 4080 (a million insertions into
+// 3000 water molecules, grid 48 x 48 x 48, order 6, 63 blocks of 7 MB a
+// frame), seconds for the energies with 1, 2, 4, 8, 16 and all 63
+// blocks per kernel: 23.2, 12.1, 10.9, 8.9, 20.0, 28.9. With too few
+// blocks there are too few threads; with too many, too much memory.
 // Every thread does what it did, so the values are the same.
-// 0 or unset: all blocks in one kernel.
-int gather_blocks() {
-  static const int n = [] {
-    const char* env = std::getenv("ERMOD_GATHER_BLOCKS");
-    const int v = (env != nullptr) ? std::atoi(env) : 0;
-    return v > 0 ? v : 0;
+//
+// The blocks of a kernel are kept within ERMOD_GATHER_MB megabytes
+// (60 unless set; 0: all blocks in one kernel), in groups of equal
+// size.
+double gather_megabytes() {
+  static const double mb = [] {
+    const char* env = std::getenv("ERMOD_GATHER_MB");
+    if (env == nullptr || env[0] == '\0') return 60.0;
+    const double v = std::atof(env);
+    return v > 0 ? v : 0.0;
   }();
-  return n;
+  return mb;
+}
+int gather_blocks_per_kernel(const int nblock, const std::size_t block_bytes) {
+  const double mb = gather_megabytes();
+  if (mb <= 0 || nblock <= 1) return nblock;
+  const double fit = mb * 1048576.0 / static_cast<double>(block_bytes);
+  const int most = (fit < 1.0) ? 1 : (fit >= static_cast<double>(nblock) ? nblock : static_cast<int>(fit));
+  const int ngroup = (nblock + most - 1) / most;
+  return (nblock + ngroup - 1) / ngroup;
 }
 WovenGrids& woven_grids() {
   static WovenGrids w;
@@ -607,9 +624,9 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
   }
 
   // one thread per (block of slots, solvent molecule), each the only
-  // writer of its uvengy elements; in one kernel, or (trial) a few
-  // blocks per kernel
-  const int blocks_at_once = (gather_blocks() > 0 && gather_blocks() < nblock) ? gather_blocks() : nblock;
+  // writer of its uvengy elements; a few blocks per kernel
+  const int blocks_at_once =
+      gather_blocks_per_kernel(nblock, static_cast<std::size_t>(ngrid) * woven_width * sizeof(real_t));
   for (int first_block = 0; first_block < nblock; first_block += blocks_at_once) {
   const int end_block = (first_block + blocks_at_once < nblock) ? first_block + blocks_at_once : nblock;
   Kokkos::parallel_for(
@@ -658,6 +675,8 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
     ++t.calls;
     t.slots += maxdst;
     t.molecules += slvmax;
+    t.blocks_per_kernel = blocks_at_once;
+    t.blocks = nblock;
   }
 }
 
@@ -850,8 +869,8 @@ void grid_times_print() {
                  "\nReciprocal-space energies from woven grids (ERMOD_GRID_TIMING): %ld calls, %.0f grids,\n"
                  "   %.0f solvent molecules a call; seconds\n",
                  e.calls, e.slots, e.molecules / static_cast<double>(e.calls));
-    if (gather_blocks() > 0)
-      std::fprintf(stderr, "   (ERMOD_GATHER_BLOCKS: %d blocks of %d grids per kernel)\n", gather_blocks(), woven_width);
+    std::fprintf(stderr, "   (last call: %d blocks of %d grids, %d blocks per kernel; ERMOD_GATHER_MB %g)\n", e.blocks,
+                 woven_width, e.blocks_per_kernel, gather_megabytes());
     std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "grids woven", e.weave, total > 0 ? 100.0 * e.weave / total : 0.0);
     std::fprintf(stderr, "   %-38s %8.3f  %5.1f %%\n", "energies of the solvent molecules", e.gather,
                  total > 0 ? 100.0 * e.gather / total : 0.0);
