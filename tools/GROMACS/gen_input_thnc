@@ -137,8 +137,8 @@ def save_parameters_fe(temp):
     with open(feparamf, "wt") as fh:
         print("&fevars", file=fh)
         print("inptemp=%f" % temp, file=fh)
-        print("numprm=2")
-        print("pickgr=1")
+        print("numprm=2", file=fh)
+        print("pickgr=1", file=fh)
         print("/", file=fh)
 
 # TODO: ljformat
@@ -277,8 +277,8 @@ def parse_mdp():
     
     print("""/
 &hist
-      eclbin=2.0e-1, ecfbin=1.0e-2, ec0bin=1.0e-3, finfac=10.0e0,
-      ecdmin=%f, ecfmns=-0.20e0, ecdcen=0.0e0, eccore=20.0e0,
+      eclbin=5.0e-2, ecfbin=2.5e-2, ec0bin=1.0e-3, finfac=10.0e0,
+      ecdmin=%f, ecfmns=-1.00e0, ecdcen=0.0e0, eccore=20.0e0,
       ecdmax=1.0e6, pecore=200
 /
 """ % options.minenergy, file=ofh)
