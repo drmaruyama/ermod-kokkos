@@ -99,6 +99,19 @@ class Insertion {
   InsertStatus place(int cnt, const real_t* bfcoord, real_t* sitepos, const real_t* cell,
                      const real_t* celllen, real_t& weight, bool announce);
 
+  // Says that the coordinates of the solvent in sitepos are those of
+  // another configuration than at the last call of place. From this
+  // call on the centre of mass of the aggregate (insorigin: the origin
+  // of the insertion at an aggregate) is worked out once for the
+  // placements that follow and kept until the next call. Without any
+  // call it is worked out for every placement. The values are the
+  // same: the insertions only write the sites of the solute, and where
+  // the solute is of a species of the aggregate nothing is kept.
+  void begin_configuration() {
+    aggregate_kept_ = true;
+    aggregate_ready_ = false;
+  }
+
  private:
   InsertStatus set_solute_origin(int cnt, const real_t* bfcoord, real_t* sitepos);
   InsertStatus set_shift_com(int cnt, real_t* sitepos, const real_t* cell, const real_t* celllen,
@@ -108,6 +121,7 @@ class Insertion {
   void set_solute_com(int cnt, real_t* sitepos, const real_t com[3]) const;
   void shift_solute_com(int cnt, real_t* sitepos, const real_t com[3]) const;
   void reffit(const real_t* bfcoord, real_t* sitepos);
+  void aggregate_center(const real_t* sitepos, real_t center[3]);
   void uniform_gauss_mixture(const real_t* cell, const real_t* celllen, real_t com[3],
                              real_t& weight, bool announce);
 
@@ -123,6 +137,11 @@ class Insertion {
   const RefStructure& ref_;
   int insml_;
   Xoshiro256ss rng_;
+
+  // the centre of mass of the aggregate for the configuration at hand
+  // (begin_configuration)
+  bool aggregate_kept_ = false, aggregate_ready_ = false;
+  real_t aggregate_com_[3] = {0, 0, 0};
 
   std::vector<real_t> refslt_bestfit_;  // reference of the solute, fitted to the current host
 

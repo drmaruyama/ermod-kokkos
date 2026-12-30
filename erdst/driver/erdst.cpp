@@ -1091,6 +1091,8 @@ void Erdst::get_uv_energy_refs(const int stnum) {
   // determine / pick solute structure
   watch_.to(Stopwatch::insertion);
   tagslt_ = m_.sltlist[0];
+  // the solvent is that of another configuration than at the last call
+  if (insertion_) insertion_->begin_configuration();
   for (int cnt = 1; cnt <= maxdst_; ++cnt) instslt_proc(cnt);
   if (stnum == t_.maxcnf / p_.skpcnf) {
     // closing the file for coordinate of flexible solute

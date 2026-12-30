@@ -207,7 +207,7 @@ InsertStatus Insertion::set_solute_origin(const int cnt, const real_t* bfcoord, 
       break;
     case INSORG_AGGCEN: {
       real_t syscen[3];
-      com_aggregate(p_, t_, sitepos, syscen);
+      aggregate_center(sitepos, syscen);
       set_solute_com(cnt, sitepos, syscen);  // centre of mass to that of the aggregate
       break;
     }
@@ -218,6 +218,33 @@ InsertStatus Insertion::set_solute_origin(const int cnt, const real_t* bfcoord, 
       return InsertStatus::unknown_insorigin;
   }
   return InsertStatus::ok;
+}
+
+// The centre of mass of the aggregate. It is a sum over all sites of
+// the species of the aggregate (19200 for a slab of 1920 molecules of
+// ten sites), and worked out for every placement it was most of a
+// run of the reference solvent with many insertions: 4456 s of 5192 s
+// with 100 insertions into each of 100000 configurations. The solvent
+// does not move between the insertions of a configuration, so the
+// centre is kept from the first of them (begin_configuration). Not
+// where the solute is itself of a species of the aggregate: then the
+// sum contains the sites that the insertion has just written.
+void Insertion::aggregate_center(const real_t* sitepos, real_t center[3]) {
+  bool keep = aggregate_kept_;
+  if (keep) {
+    const int species = t_.moltype[insml_ - 1];
+    for (int k = 0; k < max_for_spec; ++k)
+      if (p_.hostspec[k] == species) keep = false;
+  }
+  if (!keep) {
+    com_aggregate(p_, t_, sitepos, center);
+    return;
+  }
+  if (!aggregate_ready_) {
+    com_aggregate(p_, t_, sitepos, aggregate_com_);
+    aggregate_ready_ = true;
+  }
+  for (int m = 0; m < 3; ++m) center[m] = aggregate_com_[m];
 }
 
 void Insertion::shift_solute_com(const int cnt, real_t* sitepos, const real_t com[3]) const {

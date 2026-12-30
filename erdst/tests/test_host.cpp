@@ -1423,6 +1423,35 @@ int main() {
                                             (double(run.t.bfcoord[3 * a + d]) - double(run.t.bfcoord[d]))));
       expect(ok && worst < tol, "insertion: orientation as in the file");
     }
+    // the centre of the aggregate kept for the insertions of a
+    // configuration (begin_configuration): the same coordinates, bit
+    // for bit, as with the centre worked out for every placement, also
+    // after the solvent has moved
+    for (const char* system : {"ins_sphere", "ins_slab", "ins_slab_symmetric"}) {
+      Run kept, each;
+      bool ok = prepare(system, kept) && prepare(system, each);
+      ermod::Insertion ins_kept(kept.p, kept.t, kept.ref, kept.insml), ins_each(each.p, each.t, each.ref, each.insml);
+      ins_kept.seed(5, 0);
+      ins_each.seed(5, 0);
+      bool same = ok && kept.pos.size() == each.pos.size();
+      for (int conf = 0; conf < 3 && same; ++conf) {
+        // another configuration: every site before the solute moved
+        for (int q = 0; q < 3 * kept.first; ++q) {
+          const R move = R(0.375) * R(conf) * R(1 + q % 3);
+          kept.pos[q] = kept.pos[q] + move;
+          each.pos[q] = each.pos[q] + move;
+        }
+        ins_kept.begin_configuration();
+        for (int cnt = 1; cnt <= 3 && same; ++cnt) {
+          R wk = 1, we = 1;
+          same = ins_kept.place(cnt, kept.t.bfcoord.data(), kept.pos.data(), cell, celllen, wk, false) == S::ok &&
+                 ins_each.place(cnt, each.t.bfcoord.data(), each.pos.data(), cell, celllen, we, false) == S::ok &&
+                 std::memcmp(kept.pos.data(), each.pos.data(), kept.pos.size() * sizeof(R)) == 0 &&
+                 std::memcmp(&wk, &we, sizeof(R)) == 0;
+        }
+      }
+      expect(same, (std::string("insertion: the centre of the aggregate kept for a configuration, ") + system).c_str());
+    }
     // in a shell around the aggregate; in a slab
     for (const char* system : {"ins_sphere", "ins_slab", "ins_slab_symmetric"}) {
       Run run;
