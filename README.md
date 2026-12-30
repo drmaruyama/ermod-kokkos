@@ -356,8 +356,9 @@ in `parameters_fe`). Its bins are 0.002 kcal/mol
 wide within 0.25 of zero, 0.05 from there to 1.25 and 0.2 beyond,
 down to -20.25 and up to 21.25, followed by 200 logarithmic bins up to
 1e6: 685 bins for a solvent species (the example of ERmod has 2596).
-A protein, a charged solute or ions in the solvent need a wider range
-(see `ecdmin` below); with `ecdmin = -50` and `eccore = 30` there are
+A protein, a charged solute, ions in the solvent or zwitterions need a
+wider range (see `ecdmin` and `eccore` below); with `ecdmin = -50` and
+`eccore = 30` there are
 885 bins.
 
 This mesh was chosen by comparing four, with the same configurations,
@@ -437,6 +438,19 @@ devices by less than 0.001.
   -470 q^2 / L kcal/mol for a cubic cell of edge L in Angstrom: -8 for
   q = 1 and L = 60, -71 for q = 3. The energy of an ion with a solvent
   molecule can lie below -20 as well.
+- `eccore` is where the bins of constant width end. They reach to
+  `eccore` + 1.25 with the mesh above, and the logarithmic bins from
+  there to `ecdmax` are for the solute overlapping a solvent molecule
+  in the reference solvent. The solution must have no energy there:
+  the run of the solution stops with "The eccore parameter is too
+  small" and the first energy that was beyond. That energy need not
+  come from an overlap. Two zwitterions, neutral but with their
+  charged groups of the same sign facing each other, repel as strongly:
+  alanine at the surface of a glycine crystal in water had a pair
+  energy of 21.96 with a glycine molecule, above the 21.25 of
+  `eccore = 20`; with `ecdmin = -70` and `eccore = 30` the run of
+  100000 configurations went through. Raising `eccore` by 10 adds 50
+  bins a solvent species. Both runs need the same `&hist`.
 
 ### Environment variables
 
