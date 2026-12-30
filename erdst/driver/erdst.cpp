@@ -399,6 +399,9 @@ class Erdst {
   void instslt_init();
   void instslt_proc(int cnt);
   void getsolute(int insml);
+  int next_solute_structure(int stmax, real_t* psite, real_t& weight);
+  void solute_structures_ahead(int stmax, int count);
+  [[noreturn]] void solute_structure_failed(int got);
 
   bool pme() const { return p_.cltype == EL_PME || p_.cltype == EL_PPPM; }
   bool soln() const { return p_.slttype == SLT_SOLN; }
@@ -525,6 +528,11 @@ class Erdst {
   // insertion
   std::unique_ptr<Insertion> insertion_;
   bool insertion_ready_ = false;
+  // structures of a flexible solute read before they are asked for
+  // (solute_structures_ahead): coordinates, weights, and the first
+  // that has not been handed out
+  std::vector<real_t> solute_ahead_, solute_ahead_weight_;
+  std::size_t solute_ahead_next_ = 0;
   int insml_ = 0;
   std::int64_t solute_hash_ = 0;
   real_t usreal_ = 0;
@@ -793,6 +801,12 @@ int Erdst::getconf_parallel(const int maxread) {
   if (myrank_ == 0) {
     if (read_ahead_ && !reader_.running())
       reader_.start(system_, trajectory_files_, natom, frames_total_, 2 * nprocs_);
+    // The structures of a flexible solute for the insertions into the
+    // configurations taken below, read now: the thread that reads
+    // ahead waits for room at this moment, and starts to read the next
+    // configuration when the first is taken from it.
+    if (read_ahead_ && insertion_ready_ && p_.slttype == SLT_REFS_FLEX)
+      solute_structures_ahead(t_.numsite[insml_ - 1], maxdst_ * nread);
     std::vector<real_t>& readpos = frame_read_;
     real_t readcell[9] = {}, readweight[1] = {0};
     ReadAhead::Frame ahead;
@@ -1308,6 +1322,79 @@ void Erdst::instslt_init() {
 
 // ptinsrt::getsolute('proc'): the next structure of a flexible solute
 // and its weight, read on process 0 for every active process
+// What a failed read of a structure of the solute stops with.
+void Erdst::solute_structure_failed(const int got) {
+  switch (got) {
+    case 1: stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
+    case 4: stop("Unknown insstructure in getsolute");
+    case 205: halt("ins_siz");
+    case 301: halt("bst_zrw");
+    case 302: jacobi_failure();
+    case 502:
+      std::printf("  The weight file (SltWght) is ill-formed\n");
+      stop("");
+    default: stop("Failed to reload solute trajectory");
+  }
+}
+
+// Reads structures of the flexible solute until count of them are kept
+// for next_solute_structure, under one hold of the lock of the
+// plugins.
+//
+// Every insertion takes a structure, and reading it needs the lock
+// that the thread reading the configurations ahead holds while it
+// reads one. That thread starts on the next configuration when the
+// first process takes one from it, which is when the insertions
+// begin: with 37200 sites a configuration the first insertion then
+// waited about a millisecond for it, 168 s in a run of 100000
+// configurations with 100 insertions each, against 15 s for the same
+// insertions without the reading ahead. Called before a configuration
+// is taken, this reads while that thread waits for room.
+//
+// The structures come from the file in the same order and are handed
+// out in it, so the insertions get the same ones as without.
+void Erdst::solute_structures_ahead(const int stmax, const int count) {
+  const std::size_t width = static_cast<std::size_t>(3) * stmax;
+  // what has been handed out goes
+  if (solute_ahead_next_ > 0) {
+    solute_ahead_.erase(solute_ahead_.begin(),
+                        solute_ahead_.begin() + static_cast<std::ptrdiff_t>(solute_ahead_next_ * width));
+    solute_ahead_weight_.erase(solute_ahead_weight_.begin(),
+                               solute_ahead_weight_.begin() + static_cast<std::ptrdiff_t>(solute_ahead_next_));
+    solute_ahead_next_ = 0;
+  }
+  std::size_t kept = solute_ahead_weight_.size();
+  const std::size_t wanted = count > 0 ? static_cast<std::size_t>(count) : 0;
+  if (kept >= wanted) return;
+  solute_ahead_.resize(wanted * width);
+  solute_ahead_weight_.resize(wanted);
+  int got = 0;
+  {
+    std::lock_guard<std::mutex> lock(trajectory_files_);
+    for (; kept < wanted; ++kept) {
+      got = static_cast<int>(solute_.next(stmax, solute_ahead_.data() + kept * width, solute_ahead_weight_[kept]));
+      if (got != 0) break;
+    }
+  }
+  if (got != 0) solute_structure_failed(got);
+}
+
+// The next structure of the flexible solute: one read ahead if there
+// is one, otherwise from the file.
+int Erdst::next_solute_structure(const int stmax, real_t* psite, real_t& weight) {
+  const std::size_t width = static_cast<std::size_t>(3) * stmax;
+  if (solute_ahead_next_ < solute_ahead_weight_.size() &&
+      solute_ahead_.size() == solute_ahead_weight_.size() * width) {
+    const real_t* from = solute_ahead_.data() + solute_ahead_next_ * width;
+    for (std::size_t q = 0; q < width; ++q) psite[q] = from[q];
+    weight = solute_ahead_weight_[solute_ahead_next_];
+    ++solute_ahead_next_;
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(trajectory_files_);
+  return static_cast<int>(solute_.next(stmax, psite, weight));
+}
+
 void Erdst::getsolute(const int insml) {
   if (myrank_ >= nactive_) halt("ins_bug");
   const int stmax = t_.numsite[insml - 1];
@@ -1319,23 +1406,8 @@ void Erdst::getsolute(const int insml) {
     std::vector<real_t> psite(static_cast<std::size_t>(3) * stmax);
     real_t weight[1] = {0};
     for (int iproc = 1; iproc <= nactive_; ++iproc) {
-      int got = 0;
-      {
-        std::lock_guard<std::mutex> lock(trajectory_files_);
-        got = static_cast<int>(solute_.next(stmax, psite.data(), weight[0]));
-      }
-      switch (got) {
-        case 0: break;
-        case 1: stop("vmdfio_open_traj: unable to open trajectory. HISTORY must be a symlink");
-        case 4: stop("Unknown insstructure in getsolute");
-        case 205: halt("ins_siz");
-        case 301: halt("bst_zrw");
-        case 302: jacobi_failure();
-        case 502:
-          std::printf("  The weight file (SltWght) is ill-formed\n");
-          stop("");
-        default: stop("Failed to reload solute trajectory");
-      }
+      const int got = next_solute_structure(stmax, psite.data(), weight[0]);
+      if (got != 0) solute_structure_failed(got);
       if (iproc != 1) {
         par::send(psite.data(), 3 * stmax, iproc - 1, tag_sltcrd);
         par::send(weight, 1, iproc - 1, tag_sltwgt);
