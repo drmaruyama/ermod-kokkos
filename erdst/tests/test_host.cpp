@@ -1452,6 +1452,29 @@ int main() {
       }
       expect(same, (std::string("insertion: the centre of the aggregate kept for a configuration, ") + system).c_str());
     }
+    // the centre of the aggregate is, bit for bit, center_of_mass of
+    // the sites of its species gathered in their order
+    for (const char* system : {"ins_sphere", "ins_slab", "ins_slab_symmetric"}) {
+      Run run;
+      bool ok = prepare(system, run);
+      std::vector<R> mass, site;
+      for (int i = 0; ok && i < run.t.nummol; ++i) {
+        bool host = false;
+        for (int k = 0; k < ermod::max_for_spec; ++k) host = host || run.p.hostspec[k] == run.t.moltype[i];
+        if (!host) continue;
+        for (int a = run.t.mol_begin_index[i]; a < run.t.mol_begin_index[i + 1]; ++a) {
+          mass.push_back(run.t.sitemass[a - 1]);
+          for (int d = 0; d < 3; ++d) site.push_back(run.pos[3 * (a - 1) + d]);
+        }
+      }
+      R direct[3] = {0, 0, 0}, gathered[3] = {1, 1, 1};
+      if (ok && !mass.empty()) {
+        ermod::com_aggregate(run.p, run.t, run.pos.data(), direct);
+        ermod::center_of_mass(static_cast<int>(mass.size()), site.data(), mass.data(), gathered);
+      }
+      expect(ok && !mass.empty() && std::memcmp(direct, gathered, sizeof direct) == 0,
+             (std::string("insertion: centre of the aggregate as center_of_mass of its sites, ") + system).c_str());
+    }
     // in a shell around the aggregate; in a slab
     for (const char* system : {"ins_sphere", "ins_slab", "ins_slab_symmetric"}) {
       Run run;

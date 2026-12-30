@@ -74,9 +74,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     and the values are those of before.
     * Insertion at an aggregate (insposition 2 to 4 with the origin at
     the aggregate): the centre of mass of the aggregate is worked out
-    once per configuration, not once per insertion. With a slab of
-    19200 sites it was 86 % of a run of the reference solvent (4456 s
-    of 5192 s, ten million insertions). Same results.
+    once per configuration, not once per insertion, and its sums are
+    taken from the coordinates directly. With a slab of 19200 sites
+    it was 86 % of a run of the reference solvent (4456 s of 5192 s,
+    ten million insertions; 168 s with the first change). Same
+    results.
     * On a GPU the configurations of the trajectory are read ahead by
     a second thread of the first process while the calculation goes
     on (environment variable ERMOD_READ_AHEAD, 1 or 0, to ask for it
