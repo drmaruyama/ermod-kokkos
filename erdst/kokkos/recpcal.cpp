@@ -589,6 +589,56 @@ WovenGrids& woven_grids() {
   return w;
 }
 
+// Long solvent molecules. The kernel below has one thread per (block
+// of slots, solvent molecule), which goes through all sites of its
+// molecule. For water that is three sites. For a polymer of 722 sites
+// it is 2.5 million products in one thread, and with 16 such molecules
+// there are 16 threads per block: 9266 s of a run of 9636 s on an AMD
+// MI300A (20000 configurations of 16 chains, 1000 insertions of a
+// water molecule each, grids of 64 x 64 x 64, splines of order 6),
+// where 37200 sites in molecules of 3 and 10 take 2 ms a
+// configuration of 100 insertions.
+//
+// A molecule of more than "threshold" sites is therefore taken in
+// pieces of "piece" sites, one thread per (block, molecule, piece),
+// and a second kernel adds the sums of the pieces of a molecule in
+// their order. The order is fixed, so the energies do not depend on
+// how the threads run; they differ in the last digits from those of
+// one thread per molecule, which adds all sites in one chain. For
+// molecules up to the threshold nothing changes.
+//
+// The caller names the long molecules of the next call (their places
+// k in 0 .. slvmax - 1) with ermod_recpcal_long_molecules; without
+// that every molecule is taken whole, as before.
+struct LongMolecules {
+  int threshold = 64, piece = 16;
+  int count = 0, most_sites = 0;       // of the next call
+  std::vector<int> host;               // what "list" holds
+  ermod::DeviceView<int*> list;        // places k of the long molecules
+  ermod::DeviceView<real_t****> part;  // (woven_width, pieces, molecules, blocks) sums of the pieces
+};
+// ERMOD_LONG_MOLECULE: the number of sites above which a molecule is
+// long (64; 0: none is), ERMOD_PIECE_SITES: the sites of a piece (16)
+int long_molecule_setting(const char* name, const int otherwise) {
+  const char* s = std::getenv(name);
+  if (s == nullptr || *s == '\0') return otherwise;
+  char* end = nullptr;
+  const long v = std::strtol(s, &end, 10);
+  if (end == s || v < 0 || v > 1000000) return otherwise;
+  return static_cast<int>(v);
+}
+LongMolecules& long_molecules() {
+  static LongMolecules l = [] {
+    LongMolecules m;
+    m.threshold = long_molecule_setting("ERMOD_LONG_MOLECULE", 64);
+    if (m.threshold == 0) m.threshold = std::numeric_limits<int>::max();
+    m.piece = long_molecule_setting("ERMOD_PIECE_SITES", 16);
+    if (m.piece < 1) m.piece = 1;
+    return m;
+  }();
+  return l;
+}
+
 void gather_energy_woven(const char* label, const GridSize& g, const int maxdst, const int slvmax,
                          const bool use_lists, const ResidentView<const int*>& sltlist,
                          const ResidentView<const int*>& tagpt, const ResidentView<const int*>& mol_begin_index,
@@ -636,10 +686,25 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
     timer.reset();
   }
 
+  // the long molecules of this call, if the caller named any
+  LongMolecules& L = long_molecules();
+  const int nlong = L.count, long_sites = L.threshold, piece = L.piece;
+  const int npiece = nlong > 0 ? (L.most_sites + piece - 1) / piece : 0;
+
   // one thread per (block of slots, solvent molecule), each the only
   // writer of its uvengy elements; a few blocks per kernel
   const int blocks_at_once =
       gather_blocks_per_kernel(nblock, static_cast<std::size_t>(ngrid) * woven_width * sizeof(real_t));
+  if (nlong > 0 && (L.part.extent(1) < static_cast<std::size_t>(npiece) ||
+                    L.part.extent(2) < static_cast<std::size_t>(nlong) ||
+                    L.part.extent(3) < static_cast<std::size_t>(blocks_at_once))) {
+    L.part = ermod::DeviceView<real_t****>();
+    L.part = ermod::DeviceView<real_t****>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::long_molecule_pieces"), Kokkos::WithoutInitializing),
+        woven_width, npiece, nlong, blocks_at_once);
+  }
+  const ermod::DeviceView<const int*> long_list = L.list;
+  const ermod::DeviceView<real_t****> part = L.part;
   for (int first_block = 0; first_block < nblock; first_block += blocks_at_once) {
   const int end_block = (first_block + blocks_at_once < nblock) ? first_block + blocks_at_once : nblock;
   Kokkos::parallel_for(
@@ -652,6 +717,7 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
         const int svi = slvtag(i - 1);  // validated by the caller
         const int stmax = numsite(i - 1);
         const int ati0 = mol_begin_index(i - 1) - 1;
+        if (nlong > 0 && stmax > long_sites) return;  // in pieces, below
 
         real_t pairep[woven_width];
         for (int b = 0; b < woven_width; ++b) pairep[b] = 0;
@@ -680,6 +746,73 @@ void gather_energy_woven(const char* label, const GridSize& g, const int maxdst,
           uvengy(k, cnt) = uvengy(k, cnt) + pairep[b];
         }
       });
+  if (nlong > 0) {
+    // the long molecules: one thread per (block, molecule, piece) for
+    // the sites of the piece ...
+    const std::int64_t per_block = static_cast<std::int64_t>(nlong) * npiece;
+    using LongRange = Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>;
+    Kokkos::parallel_for(
+        "ermod::recpcal::energy_long_pieces", LongRange(0, per_block * (end_block - first_block)),
+        KOKKOS_LAMBDA(const std::int64_t idx) {
+          const int lb = static_cast<int>(idx / per_block);  // block within this kernel
+          const int at = static_cast<int>(idx - lb * per_block);
+          const int j = at / npiece;
+          const int pc = at - j * npiece;
+          const int blk = first_block + lb;
+          const int k = long_list(j);
+          const int i = use_lists ? tagpt(k) : k + 1;
+          const int stmax = numsite(i - 1);
+          const int site0 = pc * piece;
+          if (site0 >= stmax) return;
+          const int site1 = (site0 + piece < stmax) ? site0 + piece : stmax;
+          const int svi = slvtag(i - 1);
+          const int ati0 = mol_begin_index(i - 1) - 1;
+
+          real_t pairep[woven_width];
+          for (int b = 0; b < woven_width; ++b) pairep[b] = 0;
+          for (int sid = site0; sid < site1; ++sid) {
+            const int ptrnk = svi - 1 + sid;
+            const real_t chr = charge(ati0 + sid);
+            const int grid1 = grdslv(0, ptrnk);
+            for (int cg3 = 0; cg3 < splodr; ++cg3) {
+              const real_t fac1 = chr * splslv(cg3, 2, ptrnk);
+              const int rc3 = wrap(grdslv(2, ptrnk) - cg3, ms3);
+              for (int cg2 = 0; cg2 < splodr; ++cg2) {
+                const real_t fac2 = fac1 * splslv(cg2, 1, ptrnk);
+                const int rc2 = wrap(grdslv(1, ptrnk) - cg2, ms2);
+                for (int cg1 = 0; cg1 < splodr; ++cg1) {
+                  const real_t fac3 = fac2 * splslv(cg1, 0, ptrnk);
+                  const int rc1 = wrap(grid1 - cg1, ms1);
+                  for (int b = 0; b < woven_width; ++b)
+                    pairep[b] = pairep[b] + fac3 * woven(b, rc1, rc2, rc3, blk);
+                }
+              }
+            }
+          }
+          for (int b = 0; b < woven_width; ++b) part(b, pc, j, lb) = pairep[b];
+        });
+    // ... and one per (block, molecule) to add the pieces in order
+    Kokkos::parallel_for(
+        "ermod::recpcal::energy_long_molecules",
+        LongRange(0, static_cast<std::int64_t>(nlong) * (end_block - first_block)),
+        KOKKOS_LAMBDA(const std::int64_t idx) {
+          const int lb = static_cast<int>(idx / nlong);
+          const int j = static_cast<int>(idx - static_cast<std::int64_t>(lb) * nlong);
+          const int blk = first_block + lb;
+          const int k = long_list(j);
+          const int i = use_lists ? tagpt(k) : k + 1;
+          const int stmax = numsite(i - 1);
+          const int pieces = (stmax + piece - 1) / piece;
+          for (int b = 0; b < woven_width; ++b) {
+            const int cnt = blk * woven_width + b;
+            if (cnt >= maxdst) break;
+            if (use_lists && i == sltlist(cnt)) continue;
+            real_t sum = 0;
+            for (int pc = 0; pc < pieces; ++pc) sum = sum + part(b, pc, j, lb);
+            uvengy(k, cnt) = uvengy(k, cnt) + sum;
+          }
+        });
+  }
   }
   if (timing) {
     Kokkos::fence(label);
@@ -708,6 +841,11 @@ void gather_energy(const char* label, const GridSize& g, const int maxdst,
                    const real_t* charge_p, const real_t* splslv_p,
                    const int* grdslv_p, const real_t* cnvslt_p,
                    real_t* uvengy_p) {
+  // the long molecules were named for this call only, whichever way
+  // it takes
+  struct ForThisCall {
+    ~ForThisCall() { long_molecules().count = 0; }
+  } for_this_call;
   if (maxdst <= 0 || slvmax <= 0) return;
   if (static_cast<std::int64_t>(maxdst) * slvmax >
       std::numeric_limits<int>::max())
@@ -900,6 +1038,14 @@ namespace ermod {
 void recpcal_release() {
   solute_scratch() = SoluteScratch();
   woven_grids() = WovenGrids();
+  {
+    // the device memory goes, the setting stays
+    LongMolecules& L = long_molecules();
+    L.list = ermod::DeviceView<int*>();
+    L.part = ermod::DeviceView<real_t****>();
+    L.host.clear();
+    L.count = 0;
+  }
   grid_times_print();
 }
 
@@ -935,6 +1081,42 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst,
 // (10) and on its way to the device (11), in the spline weights of the
 // solvent on the host (12) and on their way to the device (13).
 int ermod_recpcal_grid_timing() { return grid_timing() ? 1 : 0; }
+// The solvent molecules of the next call of ermod_recpcal_energy_soln
+// or _refs that are taken in pieces (see LongMolecules): their places
+// k in 0 .. slvmax - 1, in rising order, those and only those with more
+// sites than ermod_recpcal_long_molecule_sites(), and the largest
+// number of sites among them. Holds for that one call.
+void ermod_recpcal_long_molecules(int count, const int* places, int most_sites) {
+  LongMolecules& L = long_molecules();
+  L.count = 0;
+  if (count <= 0) return;
+  bool same = static_cast<int>(L.host.size()) == count && L.list.extent(0) >= static_cast<std::size_t>(count);
+  for (int j = 0; same && j < count; ++j) same = (L.host[j] == places[j]);
+  if (!same) {
+    L.host.assign(places, places + count);
+    if (L.list.extent(0) < static_cast<std::size_t>(count)) {
+      L.list = ermod::DeviceView<int*>();
+      L.list = ermod::DeviceView<int*>(
+          Kokkos::view_alloc(std::string("ermod::recpcal::long_molecules"), Kokkos::WithoutInitializing), count);
+    }
+    if (L.list.extent(0) == static_cast<std::size_t>(count))
+      Kokkos::deep_copy(L.list, ermod::FortranView<const int*>(places, count));
+    else
+      Kokkos::deep_copy(Kokkos::subview(L.list, std::pair<int, int>(0, count)),
+                        ermod::FortranView<const int*>(places, count));
+  }
+  L.count = count;
+  L.most_sites = most_sites;
+}
+int ermod_recpcal_long_molecule_sites() { return long_molecules().threshold; }
+// for the tests: molecules of more than "threshold" sites in pieces of
+// "piece" sites (64 and 16 as the program runs)
+void ermod_recpcal_set_long_molecule_pieces(int threshold, int piece) {
+  LongMolecules& L = long_molecules();
+  L.threshold = threshold;
+  L.piece = piece > 0 ? piece : 1;
+  L.count = 0;
+}
 // ERMOD_CACHE_MB: the megabytes the kernels of a step should stay
 // within (0: no limit)
 double ermod_recpcal_cache_megabytes() { return gather_megabytes(); }

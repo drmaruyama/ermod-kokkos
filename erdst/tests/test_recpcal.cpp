@@ -63,6 +63,8 @@ void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3, int maxdst
                                const int* slvtag, const R* charge, const R* splslv,
                                const int* grdslv, const R* cnvslt, R* uvengy);
 void ermod_recpcal_set_gather(int method);
+void ermod_recpcal_long_molecules(int count, const int* places, int most_sites);
+void ermod_recpcal_set_long_molecule_pieces(int threshold, int piece);
 void ermod_recpcal_set_spread(int method);
 }
 
@@ -383,6 +385,7 @@ int main(int argc, char** argv) {
       std::uniform_real_distribution<double> U(0, 1);
       int cases = 0, differ = 0, kernel_differs = 0;
       int woven_cases = 0, woven_differ = 0, woven_wrong = 0;
+      int long_cases = 0, long_one_piece_differ = 0, long_wrong = 0, long_same = 0;
       for (int shape = 0; shape < 2; ++shape) {
         const int splodr = (shape == 0) ? 4 : 5;
         const int ms1 = (shape == 0) ? 11 : 9, ms2 = (shape == 0) ? 9 : 14, ms3 = (shape == 0) ? 13 : 10;
@@ -459,6 +462,49 @@ int main(int argc, char** argv) {
                   break;
                 }
             }
+
+            // Long molecules in pieces, with the slots woven. Here a
+            // molecule of three sites counts as long (more than two).
+            // In one piece (pieces of four sites) its energy has the
+            // bits of the molecule taken whole; in two (pieces of two)
+            // the two sums are added, which may move the last bits.
+            // The molecule of two sites and the solutes are as before.
+            if (maxdst >= 16) {
+              std::vector<int> places;
+              const int nmol = refs ? nummol : slvmax;
+              for (int k = 0; k < nmol; ++k)
+                if (numsite[(refs ? k + 1 : tagpt[k]) - 1] > 2) places.push_back(k);
+              std::vector<R> pieces[2];
+              for (int two = 0; two < 2; ++two) {
+                std::vector<R> uv(start.begin(), start.begin() + static_cast<std::ptrdiff_t>(count));
+                auto d_uv = to_device("uvengy", uv);
+                ermod_recpcal_set_gather(4);
+                ermod_recpcal_set_long_molecule_pieces(2, two ? 2 : 4);
+                ermod_recpcal_long_molecules(int(places.size()), places.data(), nsite);
+                if (refs)
+                  ermod_recpcal_energy_refs(splodr, ms1, ms2, ms3, maxdst, nummol, nummol, numatm, nsplsite,
+                                            d_mbi.data(), d_numsite.data(), d_slvtag.data(), d_charge.data(),
+                                            d_splslv.data(), d_grdslv.data(), d_cnvslt.data(), d_uv.data());
+                else
+                  ermod_recpcal_energy_soln(splodr, ms1, ms2, ms3, maxdst, slvmax, nummol, numatm, nsplsite,
+                                            d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
+                                            d_slvtag.data(), d_charge.data(), d_splslv.data(), d_grdslv.data(),
+                                            d_cnvslt.data(), d_uv.data());
+                ermod_recpcal_set_gather(0);
+                ermod_recpcal_set_long_molecule_pieces(64, 16);
+                pieces[two].resize(count);
+                Kokkos::deep_copy(ermod::FortranView<R*>(pieces[two].data(), count), d_uv);
+              }
+              ++long_cases;
+              if (std::memcmp(pieces[0].data(), result[4].data(), count * sizeof(R)) != 0) ++long_one_piece_differ;
+              if (std::memcmp(pieces[1].data(), result[4].data(), count * sizeof(R)) == 0) ++long_same;
+              for (std::size_t q = 0; q < count; ++q)
+                if (!(std::fabs(double(pieces[1][q]) - double(result[4][q])) <=
+                      1e-4 * (1.0 + std::fabs(double(result[4][q]))))) {
+                  ++long_wrong;
+                  break;
+                }
+            }
           }
         }
       }
@@ -470,6 +516,11 @@ int main(int argc, char** argv) {
                   "more than the last bits in %d  %s\n",
                   woven_cases, woven_differ, woven_wrong, woven_wrong == 0 ? "ok" : "FAIL");
       if (woven_wrong != 0) ++nfail;
+      std::printf("energies of long molecules gathered in pieces, %d cases: in one piece bits differ from the whole "
+                  "molecule in %d, in two pieces more than the last bits in %d (the same bits in %d)  %s\n",
+                  long_cases, long_one_piece_differ, long_wrong, long_same,
+                  long_cases > 0 && long_one_piece_differ == 0 && long_wrong == 0 ? "ok" : "FAIL");
+      if (long_cases == 0 || long_one_piece_differ != 0 || long_wrong != 0) ++nfail;
     }
 
     // plans and scratch arrays hold device memory

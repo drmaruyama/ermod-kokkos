@@ -78,6 +78,8 @@ void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3, int maxdst
                                const ermod::real_t* charge, const ermod::real_t* splslv,
                                const int* grdslv, const ermod::real_t* cnvslt,
                                ermod::real_t* uvengy);
+void ermod_recpcal_long_molecules(int count, const int* places, int most_sites);
+int ermod_recpcal_long_molecule_sites();
 }
 
 namespace {
@@ -128,6 +130,7 @@ class Reciprocal {
     }
     Kokkos::deep_copy(slvtag_, slvtag_h_);
     nsplsite_ = ptrnk;
+    numsite_h_.assign(numsite, numsite + nummol);
 
     splslv_ = ermod::DeviceView<real_t***>("ermod::recp::splslv", order, 3, ptrnk);
     grdslv_ = ermod::DeviceView<int**>("ermod::recp::grdslv", 3, ptrnk);
@@ -327,10 +330,21 @@ class Reciprocal {
   bool energy(const int maxdst, const int slvmax, const int numatm, const int* tagpt_host,
               const int* sltlist_dev, const int* tagpt_dev, const int* mol_begin_index_dev,
               const int* numsite_dev, const real_t* charge_dev, real_t* uvengy_dev) const {
+    // the molecules with so many sites that the kernel takes them in
+    // pieces (ermod_recpcal_long_molecules)
+    const int long_sites = ermod_recpcal_long_molecule_sites();
+    long_places_.clear();
+    int most_sites = 0;
     for (int k = 0; k < slvmax; ++k) {
       const int i = tagpt_host ? tagpt_host[k] : k + 1;
       if (slvtag_h_(i - 1) <= 0) return false;
+      const int sites = numsite_h_[static_cast<std::size_t>(i - 1)];
+      if (sites > long_sites) {
+        long_places_.push_back(k);
+        if (sites > most_sites) most_sites = sites;
+      }
     }
+    ermod_recpcal_long_molecules(static_cast<int>(long_places_.size()), long_places_.data(), most_sites);
     if (tagpt_host)
       ermod_recpcal_energy_soln(order_, ms_[0], ms_[1], ms_[2], maxdst, slvmax, nummol_, numatm,
                                 nsplsite_, sltlist_dev, tagpt_dev, mol_begin_index_dev,
@@ -351,6 +365,8 @@ class Reciprocal {
   int nummol_;
   int nsplsite_ = 0;
   ermod::BSpline spline_;
+  std::vector<int> numsite_h_;               // sites of every molecule
+  mutable std::vector<int> long_places_;     // work of energy()
 
   // device arrays and, where the host fills them, their host copies
   ermod::DeviceView<int*> slvtag_;          // first spline entry of each molecule, 1-based
