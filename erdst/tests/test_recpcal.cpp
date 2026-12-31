@@ -491,7 +491,7 @@ int main(int argc, char** argv) {
                                             d_slvtag.data(), d_charge.data(), d_splslv.data(), d_grdslv.data(),
                                             d_cnvslt.data(), d_uv.data());
                 ermod_recpcal_set_gather(0);
-                ermod_recpcal_set_long_molecule_pieces(64, 16);
+                ermod_recpcal_set_long_molecule_pieces(64, 0);  // 0: the piece of the build
                 pieces[two].resize(count);
                 Kokkos::deep_copy(ermod::FortranView<R*>(pieces[two].data(), count), d_uv);
               }

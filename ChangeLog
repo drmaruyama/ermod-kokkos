@@ -80,8 +80,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     ten million insertions; 168 s with the first change). Same
     results.
     * On a GPU the reciprocal-space energy of a solvent molecule of
-    more than 64 sites is summed in pieces of 16 sites, each by a
-    thread of its own, and the pieces are added in order. One thread
+    more than 64 sites is summed in pieces of 16 sites (4 with Kokkos
+    CUDA, where short threads are faster: 274 s in place of 879 s on a
+    GeForce RTX 4080 SUPER), each by a thread of its own, and the
+    pieces are added in order. One thread
     per molecule was 97 % of a run with 16 polymer chains of 722 sites
     as the solvent. The last digits of the energies of such molecules
     differ from before; nothing changes for smaller molecules.
