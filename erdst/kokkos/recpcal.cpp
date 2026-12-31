@@ -589,18 +589,24 @@ WovenGrids& woven_grids() {
   return w;
 }
 
-// The sites of a piece where ERMOD_PIECE_SITES does not say. Measured
-// with 16 chains of 722 sites as the solvent and 1000 insertions a
-// configuration, seconds in the two kernels for 20000 configurations:
-// GeForce RTX 4080 SUPER (Kokkos CUDA) 1: 335, 2: 276, 4: 274, 8: 461,
-// 16: 879; MI300A (Kokkos HIP) 4: 119, 16: 100.
-constexpr int default_piece_sites() {
+// Where ERMOD_LONG_MOLECULE and ERMOD_PIECE_SITES do not say: the number
+// of sites above which a molecule is long, and the sites of a piece.
+// Short threads are faster with Kokkos CUDA and not with Kokkos HIP.
+// Seconds in the kernels on a GeForce RTX 4080 SUPER (MI300A):
+//   16 chains of 722 sites, 1000 insertions, 20000 configurations,
+//   pieces of 1: 335, 2: 276, 4: 274 (119), 8: 461, 16: 879 (100)
+//   1920 molecules of 10 sites and 6000 of 3, 100 insertions, 1000
+//   configurations: no long molecules 6.56; more than 2 sites in pieces
+//   of 4: 5.68, of 2: 5.86; more than 4 sites in pieces of 4: 5.48,
+//   of 2: 4.30
 #if defined(KOKKOS_ENABLE_CUDA)
-  return std::is_same_v<ermod::ExecSpace, Kokkos::Cuda> ? 4 : 16;
+constexpr bool short_threads = std::is_same_v<ermod::ExecSpace, Kokkos::Cuda>;
 #else
-  return 16;
+constexpr bool short_threads = false;
 #endif
-}
+constexpr int default_long_molecule_sites() { return short_threads ? 4 : 64; }
+constexpr int default_piece_sites() { return short_threads ? 2 : 16; }
+
 // Long solvent molecules. The kernel below has one thread per (block
 // of slots, solvent molecule), which goes through all sites of its
 // molecule. For water that is three sites. For a polymer of 722 sites
@@ -623,14 +629,14 @@ constexpr int default_piece_sites() {
 // k in 0 .. slvmax - 1) with ermod_recpcal_long_molecules; without
 // that every molecule is taken whole, as before.
 struct LongMolecules {
-  int threshold = 64, piece = default_piece_sites();
+  int threshold = default_long_molecule_sites(), piece = default_piece_sites();
   int count = 0, most_sites = 0;       // of the next call
   std::vector<int> host;               // what "list" holds
   ermod::DeviceView<int*> list;        // places k of the long molecules
   ermod::DeviceView<real_t****> part;  // (woven_width, pieces, molecules, blocks) sums of the pieces
 };
 // ERMOD_LONG_MOLECULE: the number of sites above which a molecule is
-// long (64; 0: none is), ERMOD_PIECE_SITES: the sites of a piece
+// long (0: none is), ERMOD_PIECE_SITES: the sites of a piece
 int long_molecule_setting(const char* name, const int otherwise) {
   const char* s = std::getenv(name);
   if (s == nullptr || *s == '\0') return otherwise;
@@ -642,7 +648,7 @@ int long_molecule_setting(const char* name, const int otherwise) {
 LongMolecules& long_molecules() {
   static LongMolecules l = [] {
     LongMolecules m;
-    m.threshold = long_molecule_setting("ERMOD_LONG_MOLECULE", 64);
+    m.threshold = long_molecule_setting("ERMOD_LONG_MOLECULE", default_long_molecule_sites());
     if (m.threshold == 0) m.threshold = std::numeric_limits<int>::max();
     m.piece = long_molecule_setting("ERMOD_PIECE_SITES", default_piece_sites());
     if (m.piece < 1) m.piece = 1;
@@ -1122,11 +1128,10 @@ void ermod_recpcal_long_molecules(int count, const int* places, int most_sites) 
 }
 int ermod_recpcal_long_molecule_sites() { return long_molecules().threshold; }
 // for the tests: molecules of more than "threshold" sites in pieces of
-// "piece" sites; piece 0: that of the build (as the program runs: 64, and
-// 4 sites with Kokkos CUDA, 16 otherwise)
+// "piece" sites; a negative threshold and piece 0: those of the build
 void ermod_recpcal_set_long_molecule_pieces(int threshold, int piece) {
   LongMolecules& L = long_molecules();
-  L.threshold = threshold;
+  L.threshold = threshold >= 0 ? threshold : default_long_molecule_sites();
   L.piece = piece > 0 ? piece : default_piece_sites();
   L.count = 0;
 }
