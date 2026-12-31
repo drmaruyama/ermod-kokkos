@@ -464,7 +464,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_LIBM_ERF` | set: the error function of the C library, in real space on a CPU and in the self-energy of the solute on every device; slower (see below) |
 | `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster for a large solute, for more memory on the device; same results (see below) |
 | `ERMOD_READ_AHEAD` | `1` or `0`: a second thread reads the configurations of the trajectory ahead, or not. By default it does on a GPU and does not on a CPU (see "Reading ahead" below). Same results |
-| `ERMOD_CACHE_MB` | a number: on a GPU, with many insertions a configuration, the megabytes of grids that the kernels of the reciprocal-space part work on at a time (`0`: no limit). By default 60 on an NVIDIA GPU, where it was measured on one (GeForce RTX 4080 SUPER: the run of a million insertions into 3000 water molecules took 42 s in place of 67 s), and no limit elsewhere: on an AMD MI300A 60 was slower. Best near the size of the cache of the device. Same results |
+| `ERMOD_CACHE_MB` | a number: on a GPU, with many insertions a configuration, the megabytes of grids that the kernels of the reciprocal-space part work on at a time (`0`: no limit). By default 60 on an NVIDIA GPU, where it was measured on one (GeForce RTX 4080 SUPER: the run of a million insertions into 3000 water molecules took 42 s in place of 67 s), and no limit elsewhere: on an AMD MI300A 60 was slower. See "A system with a larger grid" under "Performance" for both devices with grids of 72 x 72 x 72. Same results |
 | `ERMOD_HOST_ISA` | `generic`, `avx2` or `avx512`: the instructions the loops of the host side use, if the processor has them. By default the widest it has, named in the first line the program prints (`host loops: ...`). Same results with all three; for comparisons |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
 
@@ -576,6 +576,15 @@ example under "Performance" it took a solution run from 19.3 s to
 11.8 s, and the reference solvent from 108 s to 100 s (as measured
 when it was introduced).
 
+A flexible solute (`slttype = 3`) takes a structure from its own
+trajectory for every insertion, and the two threads must not read
+through the plugins at the same time. The structures for the
+insertions into a configuration are therefore read together, before
+the configuration is taken from the second thread, which reads the
+next one from that moment on. Read one by one, the first of them
+waited for that thread to finish a configuration: 168 s in place of
+15 s in the run of "A system with a larger grid".
+
 On a CPU, where every core has a process of its own to run, it is off.
 `ERMOD_READ_AHEAD=1` and `ERMOD_READ_AHEAD=0` ask for it or against
 it. With `ERMOD_TIMING`, "reading the configurations" is then the time
@@ -631,6 +640,57 @@ its Figure 5), the run takes 118 s, and 127 s without
   (`host loops: AVX-512`).
 
 `ERMOD_TIMING` prints such a table for any run.
+
+#### A system with a larger grid
+
+Alanine at the surface of a slab of glycine in water: 1920 glycine
+molecules of ten sites, the aggregate of the insertion (`insposition
+= 3`, `hostspec = 1`), and 6000 water molecules, 37200 sites of the
+solvent; a flexible solute of 13 sites; PME on a grid of 72 x 72 x 72
+with splines of order 6; 100000 configurations of the reference
+solvent with 100 insertions each; two solvent species with 985 bins
+each (the mesh of "The energy mesh" with the range to -70 and 30).
+Seconds:
+
+| | 8 processes on a CPU | GeForce RTX 4080 SUPER | AMD MI300A |
+|---|---|---|---|
+| reference solvent | about 7500 | 1244 | 639 |
+| potential grids of the solute | 4735 | 205 | 169 |
+| reciprocal-space energies | 2048 | 748 | 274 |
+| real-space part | 269 | 22 | 27 |
+| histograms and correlation matrix | 195 | 164 | 108 |
+
+(The CPU, Sapphire Rapids with MPI, was measured with 1000
+configurations, 78 s, and is given a hundredfold. The MI300A was
+measured before the last change to the self-energy on a device, which
+took 59 s from the run on the other GPU.)
+
+- With a small solute and a large grid the time is that of reciprocal
+  space on every machine; the real-space part, the largest for the
+  protein above, is 2 to 4 %.
+- The two GPUs want opposite settings of `ERMOD_CACHE_MB`, here as
+  for the small molecule of 3000 water molecules. Run of the reference
+  solvent, and its reciprocal-space energies alone, in seconds:
+
+  | `ERMOD_CACHE_MB` | RTX 4080 SUPER | | MI300A | |
+  |---|---|---|---|---|
+  | 30 | 1720 | 1062 | | |
+  | 60 | 1307 | 748 | 1495 | 790 |
+  | 120 | 1445 | 874 | 1409 | 441 |
+  | 200 | 2006 | 1299 | | |
+  | 0 (no limit) | 2036 | 1298 | 649 | 279 |
+
+  (Before the change to the self-energy; the MI300A with 120 also
+  before the work arrays kept their room, which cost it some 380 s.)
+  The defaults, 60 with Kokkos CUDA and no limit with Kokkos HIP, are
+  the best of each column for both grids measured, 48 x 48 x 48 and
+  72 x 72 x 72.
+- When this system was first run, the reference solvent took 5124 s
+  on the MI300A, of which 4461 s were "insertion of the solute": the
+  centre of mass of the aggregate, a sum over its 19200 sites, was
+  worked out for every insertion. It is now worked out once per
+  configuration (4 s for the insertions, and 11 s more under "reading
+  the configurations" for the structures of the solute).
 
 ### On a CPU
 
