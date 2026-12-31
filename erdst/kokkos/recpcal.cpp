@@ -793,6 +793,7 @@ struct SoluteScratch {
   ermod::DeviceView<int*> tagslt_batch;        // molecule of every slot
   ermod::DeviceView<complex_t****> rcp_batch;  // (ms1/2 + 1, ms2, ms3, slots)
   ermod::DeviceView<real_t**> self_planes;     // (ms3, slots) self-energy, plane by plane
+  ermod::DeviceView<real_t*> self_rows;        // (ms2 * ms3 * slots) the same, row by row
 };
 SoluteScratch& solute_scratch() {
   static SoluteScratch s;
@@ -1267,10 +1268,21 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
 
   // ---- 3. self-energy. A sum taken by a kernel as a whole depends on
   // how the device divides it among its threads, and one thread per
-  // slot going through the whole grid is slow on a GPU. So: one thread
-  // per plane (third index) of every slot sums its plane in the order
-  // of the memory, and the sums of the planes are added in order on
-  // the host. The order is fixed, whatever the threads do.
+  // slot going through the whole grid is slow on a GPU. So the order
+  // is fixed in three steps, whatever the threads do: one thread per
+  // row (first index) of every slot adds the terms of its row in the
+  // order of the memory, one thread per plane (third index) adds the
+  // sums of its rows in order, and the sums of the planes are added
+  // in order on the host.
+  //
+  // (One thread per plane adding all terms of its plane, as it was,
+  // took a time that did not depend on the number of slots: 0.2 ms a
+  // call on a GeForce RTX 4080 SUPER for 10, 20 or 40 grids of 72 x 72
+  // x 72, and 0.7 ms on an AMD MI300A for 20 or 100, a tenth of a run.
+  // A thread then reads 2664 elements one after the other, and there
+  // are too few threads for the device to fill the waits. With the
+  // rows the last digits of the self-energies differ from those of
+  // before, once.)
   const bool ms1_even = (ms1 % 2 == 0);
   const ResidentView<const real_t*> engfac_flat(engfac_p, nhalf);
   // (Without a place for the self-energies on the host, the sums of
@@ -1290,27 +1302,43 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
     scratch.self_planes = ermod::DeviceView<real_t**>(
         Kokkos::view_alloc(std::string("ermod::recpcal::self_planes"), Kokkos::WithoutInitializing), ms3, nbatch);
   }
+  const std::int64_t nrow = static_cast<std::int64_t>(ms2) * ms3;  // rows of a slot
+  if (static_cast<std::int64_t>(scratch.self_rows.extent(0)) < nrow * nbatch) {
+    scratch.self_rows = ermod::DeviceView<real_t*>();
+    scratch.self_rows = ermod::DeviceView<real_t*>(
+        Kokkos::view_alloc(std::string("ermod::recpcal::self_rows"), Kokkos::WithoutInitializing),
+        static_cast<std::size_t>(nrow * nbatch));
+  }
   const ermod::DeviceView<real_t**> self_planes = scratch.self_planes;
-  const int nplane = cc * ms2;  // elements of a plane
+  const ermod::DeviceView<real_t*> self_rows = scratch.self_rows;
   {
     const ResidentView<const complex_t*> rcp_read(rcp_p, static_cast<std::int64_t>(nhalf) * nbatch);
+    // the rows: row "at" of slot b is (j, k) with at = j + ms2 * k
+    Kokkos::parallel_for(
+        "ermod::recpcal::self_energy_rows",
+        Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, nrow * nbatch),
+        KOKKOS_LAMBDA(const std::int64_t idx) {
+          const std::int64_t b = idx / nrow;
+          const int at = static_cast<int>(idx - b * nrow) * cc;
+          const std::int64_t base = static_cast<std::int64_t>(nhalf) * b + at;
+          real_t sum = 0;
+          for (int i = 0; i < cc; ++i) {
+            const complex_t z = rcp_read(base + i);
+            const real_t e = engfac_flat(at + i) * (z.real() * z.real() + z.imag() * z.imag());
+            sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
+          }
+          self_rows(idx) = sum;
+        });
+    // the planes: the rows of a plane lie together
     Kokkos::parallel_for(
         "ermod::recpcal::self_energy_planes",
         Kokkos::RangePolicy<ermod::ExecSpace, Kokkos::IndexType<std::int64_t>>(0, static_cast<std::int64_t>(nbatch) * ms3),
         KOKKOS_LAMBDA(const std::int64_t idx) {
           const int b = static_cast<int>(idx / ms3);
           const int plane = static_cast<int>(idx - static_cast<std::int64_t>(b) * ms3);
-          const int first = plane * nplane;
-          const std::int64_t base = static_cast<std::int64_t>(nhalf) * b + first;
+          const std::int64_t base = nrow * b + static_cast<std::int64_t>(plane) * ms2;
           real_t sum = 0;
-          for (int row = 0; row < ms2; ++row) {
-            const int at = row * cc;
-            for (int i = 0; i < cc; ++i) {
-              const complex_t z = rcp_read(base + at + i);
-              const real_t e = engfac_flat(first + at + i) * (z.real() * z.real() + z.imag() * z.imag());
-              sum += (i == 0 || (ms1_even && i == cc - 1)) ? real_t(0.5) * e : e;
-            }
-          }
+          for (int row = 0; row < ms2; ++row) sum += self_rows(base + row);
           self_planes(plane, column0 + b) = sum;
         });
   }

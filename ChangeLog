@@ -178,9 +178,14 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     order. Before, the order depended on how the threads happened to
     run, and with a solute of more than a few dozen sites the last
     digits of the results differed from run to run.
-    * The self-energy of the solute in reciprocal space is summed plane
-    by plane of the grid, in a fixed order, for all configurations of a
-    block by one kernel.
+    * The self-energy of the solute in reciprocal space is summed in a
+    fixed order for all configurations of a batch: the terms of a row
+    of the grid, the rows of a plane, the planes. (Summed plane by
+    plane without the rows at first; with the rows the last digits of
+    the self-energies on a GPU changed once more. A thread per plane
+    took 0.2 ms a call on a GeForce RTX 4080 SUPER and 0.7 ms on an
+    AMD MI300A whatever the number of grids, 7 % and 11 % of a run
+    with grids of 72 x 72 x 72.)
     * The correlation matrix is updated element by element, so that no
     single thread carries most of the work. The values are the same.
     * The bins of the solute-solvent energies are found by a kernel;
