@@ -81,6 +81,7 @@ int fmod_pos(int x, int m) { return ((x % m) + m) % m; }
 // the grids with the charges spread in the two ways of a single thread
 int spread_cases = 0, spread_differ = 0;
 int spread_rows_cases = 0, spread_rows_differ = 0;
+int uneven_cases = 0, uneven_differ = 0;
 
 }  // namespace
 
@@ -280,6 +281,29 @@ int main(int argc, char** argv) {
           if (std::memcmp(grids_of[0].data(), grids_of[1].data(), grids_of[0].size() * sizeof(R)) != 0 ||
               std::memcmp(self_of[0].data(), self_of[1].data(), self_of[0].size() * sizeof(R)) != 0)
             ++spread_rows_differ;
+
+          // the grids made in two batches that are smaller than the one
+          // above, for which the work arrays were made, and of unequal
+          // size (all slots but the last, then the last): the same
+          // bits again
+          if (maxdst >= 3) {
+            const int head = maxdst - 1;
+            ermod::DeviceView<R*> d_uneven("cnvslt_uneven", std::size_t(ngrid) * maxdst);
+            std::vector<R> self_uneven(maxdst, R(0)), grids_uneven(std::size_t(ngrid) * maxdst);
+            ermod_recpcal_clear_grids(ms1, ms2, ms3, maxdst, d_uneven.data());
+            ermod_recpcal_solute_grids(1, head, stmax, splodr, ms1, ms2, ms3, nummol, numatm, tags.data(),
+                                       splval.data(), grdval.data(), d_mbi.data(), d_charge.data(), d_uneven.data(),
+                                       d_engfac.data(), self_uneven.data());
+            ermod_recpcal_solute_grids(maxdst, 1, stmax, splodr, ms1, ms2, ms3, nummol, numatm, tags.data() + head,
+                                       splval.data() + std::size_t(splodr) * 3 * stmax * head,
+                                       grdval.data() + std::size_t(3) * stmax * head, d_mbi.data(), d_charge.data(),
+                                       d_uneven.data(), d_engfac.data(), self_uneven.data() + head);
+            Kokkos::deep_copy(ermod::FortranView<R*>(grids_uneven.data(), grids_uneven.size()), d_uneven);
+            ++uneven_cases;
+            if (std::memcmp(grids_uneven.data(), grids_of[1].data(), grids_uneven.size() * sizeof(R)) != 0 ||
+                std::memcmp(self_uneven.data(), self_of[1].data(), self_uneven.size() * sizeof(R)) != 0)
+              ++uneven_differ;
+          }
         }
 
         // the grids once more with the charges spread by the kernel
@@ -336,6 +360,9 @@ int main(int argc, char** argv) {
     std::printf("grids made together, charges spread by rows and by planes, %d cases: bits differ in %d  %s\n",
                 spread_rows_cases, spread_rows_differ, spread_rows_differ == 0 ? "ok" : "FAIL");
     if (spread_rows_differ != 0) ++nfail;
+    std::printf("grids made together, in one batch and in two of unequal size, %d cases: bits differ in %d  %s\n",
+                uneven_cases, uneven_differ, uneven_cases > 0 && uneven_differ == 0 ? "ok" : "FAIL");
+    if (uneven_cases == 0 || uneven_differ != 0) ++nfail;
 
     // ---- the ways to gather the energies (ermod_recpcal_set_gather):
     // the kernel with one thread per slot and molecule (1), with

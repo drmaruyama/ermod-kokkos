@@ -79,6 +79,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     it was 86 % of a run of the reference solvent (4456 s of 5192 s,
     ten million insertions; 168 s with the first change). Same
     results.
+    * The work arrays for the potential grids of the solute keep the
+    room of the largest batch. Where the insertions of a configuration
+    do not divide evenly into batches they were allocated twice per
+    configuration (190 s of a run with ERMOD_CACHE_MB=120 on a GeForce
+    RTX 4080 SUPER). Same results.
     * With a flexible solute (slttype = 3) and the configurations read
     ahead, the structures of the solute for the insertions into a
     configuration are read together before the configuration is

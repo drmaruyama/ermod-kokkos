@@ -1165,10 +1165,21 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   }
 
   // ---- the spline data of the solute in every slot: host -> device
+  //
+  // The work arrays have room for the largest batch so far and are not
+  // made anew for a smaller one. The slots of a configuration come in
+  // batches of equal size except the last, where the number of slots
+  // is not a multiple of the number of batches (100 slots in batches
+  // of 34, 34 and 32): made to fit every batch exactly, the arrays
+  // were allocated twice per configuration, a millisecond each time
+  // for the array in reciprocal space, on a GeForce RTX 4080 SUPER and
+  // on an AMD MI300A alike (190 s and 388 s in a run of 100000
+  // configurations, grids of 72 x 72 x 72, ERMOD_CACHE_MB=120). A
+  // batch uses the first nbatch slots of them.
   SoluteScratch& scratch = solute_scratch();
   if (static_cast<int>(scratch.splval_batch.extent(0)) != splodr ||
       static_cast<int>(scratch.splval_batch.extent(2)) != stmax ||
-      static_cast<int>(scratch.splval_batch.extent(3)) != nbatch) {
+      static_cast<int>(scratch.splval_batch.extent(3)) < nbatch) {
     scratch.splval_batch = ermod::DeviceView<real_t****>();
     scratch.grdval_batch = ermod::DeviceView<int***>();
     scratch.tagslt_batch = ermod::DeviceView<int*>();
@@ -1183,15 +1194,28 @@ void ermod_recpcal_solute_grids(int first, int nbatch, int stmax, int splodr, in
   }
   if (static_cast<int>(scratch.rcp_batch.extent(0)) != cc || static_cast<int>(scratch.rcp_batch.extent(1)) != ms2 ||
       static_cast<int>(scratch.rcp_batch.extent(2)) != ms3 ||
-      static_cast<int>(scratch.rcp_batch.extent(3)) != nbatch) {
+      static_cast<int>(scratch.rcp_batch.extent(3)) < nbatch) {
     scratch.rcp_batch = ermod::DeviceView<complex_t****>();
     scratch.rcp_batch = ermod::DeviceView<complex_t****>(
         Kokkos::view_alloc(std::string("ermod::recpcal::rcp_batch"), Kokkos::WithoutInitializing), cc, ms2, ms3,
         nbatch);
   }
-  Kokkos::deep_copy(scratch.splval_batch, ermod::FortranView<const real_t****>(splval_host, splodr, 3, stmax, nbatch));
-  Kokkos::deep_copy(scratch.grdval_batch, ermod::FortranView<const int***>(grdval_host, 3, stmax, nbatch));
-  Kokkos::deep_copy(scratch.tagslt_batch, ermod::FortranView<const int*>(tagslt_host, nbatch));
+  if (static_cast<int>(scratch.splval_batch.extent(3)) == nbatch) {
+    Kokkos::deep_copy(scratch.splval_batch,
+                      ermod::FortranView<const real_t****>(splval_host, splodr, 3, stmax, nbatch));
+    Kokkos::deep_copy(scratch.grdval_batch, ermod::FortranView<const int***>(grdval_host, 3, stmax, nbatch));
+    Kokkos::deep_copy(scratch.tagslt_batch, ermod::FortranView<const int*>(tagslt_host, nbatch));
+  } else {
+    // a batch smaller than the room: its slots are the first ones, and
+    // with the last index running slowest they lie together
+    const std::pair<int, int> slots(0, nbatch);
+    Kokkos::deep_copy(Kokkos::subview(scratch.splval_batch, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL, slots),
+                      ermod::FortranView<const real_t****>(splval_host, splodr, 3, stmax, nbatch));
+    Kokkos::deep_copy(Kokkos::subview(scratch.grdval_batch, Kokkos::ALL, Kokkos::ALL, slots),
+                      ermod::FortranView<const int***>(grdval_host, 3, stmax, nbatch));
+    Kokkos::deep_copy(Kokkos::subview(scratch.tagslt_batch, slots),
+                      ermod::FortranView<const int*>(tagslt_host, nbatch));
+  }
   const ermod::DeviceView<const real_t****> splval = scratch.splval_batch;
   const ermod::DeviceView<const int***> grdval = scratch.grdval_batch;
   const ermod::DeviceView<const int*> tagslt = scratch.tagslt_batch;
