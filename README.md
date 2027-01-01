@@ -700,6 +700,42 @@ configurations, 78 s, and is given a hundredfold.)
   configuration (4 s for the insertions, and 11 s more under "reading
   the configurations" for the structures of the solute).
 
+#### A solvent of long molecules
+
+Water in a polymer: 16 chains of 722 sites as the solvent, a rigid
+water molecule as the solute; PME on a grid of 64 x 64 x 64 with
+splines of order 6; 20000 configurations of the reference solvent
+with 1000 insertions each. Seconds:
+
+| | GeForce RTX 4080 SUPER | AMD MI300A |
+|---|---|---|
+| reference solvent, every molecule summed whole | 29117 | 9636 |
+| reference solvent | 754 | 432 |
+| potential grids of the solute | 274 | 162 |
+| reciprocal-space energies | 391 | 186 |
+| of which the grids woven | 114 | 86 |
+| of which the energies of the solvent molecules | 276 | 100 |
+| real-space part | 13 | 26 |
+
+- The reciprocal-space energy of a solvent molecule is a sum over its
+  sites of the potential grids of the insertions, and a kernel with
+  one thread per molecule has 16 threads for each block of grids
+  here, each with 722 sites to go through: 97 % and 99 % of the first
+  line. A long molecule is therefore summed in pieces, each by a
+  thread of its own, and the pieces are added in order
+  (`ERMOD_LONG_MOLECULE`, `ERMOD_PIECE_SITES`; the first line was
+  measured with `ERMOD_LONG_MOLECULE=0`, on the MI300A before the
+  change).
+- The two GPUs want different pieces. Energies of the solvent
+  molecules on the RTX 4080 SUPER with pieces of 1, 2, 4, 8 and 16
+  sites: 335, 276, 274, 461 and 879 s; on the MI300A with 4 and 16:
+  119 and 100 s. The defaults are 2 with Kokkos CUDA and 16 with
+  Kokkos HIP.
+- The sum of a long molecule is made in another order than before,
+  and the last digits of its energy differ. With the same seed the
+  free energy of solvation was 12.22515 kcal/mol with the molecules
+  summed whole and 12.22517 in pieces of 2 (RTX 4080 SUPER).
+
 ### On a CPU
 
 On a CPU most of the time goes into loops that the compiler turns into
