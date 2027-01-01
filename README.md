@@ -655,16 +655,14 @@ Seconds:
 
 | | 8 processes on a CPU | GeForce RTX 4080 SUPER | AMD MI300A |
 |---|---|---|---|
-| reference solvent | about 7500 | 1244 | 639 |
-| potential grids of the solute | 4735 | 205 | 169 |
-| reciprocal-space energies | 2048 | 748 | 274 |
+| reference solvent | about 7500 | 1019 | 641 |
+| potential grids of the solute | 4735 | 205 | 142 |
+| reciprocal-space energies | 2048 | 523 | 291 |
 | real-space part | 269 | 22 | 27 |
 | histograms and correlation matrix | 195 | 164 | 108 |
 
 (The CPU, Sapphire Rapids with MPI, was measured with 1000
-configurations, 78 s, and is given a hundredfold. The MI300A was
-measured before the last change to the self-energy on a device, which
-took 59 s from the run on the other GPU.)
+configurations, 78 s, and is given a hundredfold.)
 
 - With a small solute and a large grid the time is that of reciprocal
   space on every machine; the real-space part, the largest for the
@@ -681,11 +679,20 @@ took 59 s from the run on the other GPU.)
   | 200 | 2006 | 1299 | | |
   | 0 (no limit) | 2036 | 1298 | 649 | 279 |
 
-  (Before the change to the self-energy; the MI300A with 120 also
-  before the work arrays kept their room, which cost it some 380 s.)
+  (Before two later changes, to the self-energy on a device and to
+  the sums of the energies with Kokkos CUDA, for which see below; the
+  MI300A with 120 also before the work arrays kept their room, which
+  cost it some 380 s.)
   The defaults, 60 with Kokkos CUDA and no limit with Kokkos HIP, are
   the best of each column for both grids measured, 48 x 48 x 48 and
   72 x 72 x 72.
+- With Kokkos CUDA the reciprocal-space energy of a molecule of more
+  than 4 sites, here glycine, is summed in pieces of 2 sites, each by
+  a thread of its own (`ERMOD_LONG_MOLECULE`, `ERMOD_PIECE_SITES`):
+  on the RTX 4080 SUPER short threads are faster, and the energies
+  went from 748 s to 523 s, the run from 1244 s to 1019 s. The free
+  energy of solvation moved by 0.00001 kcal/mol. On the MI300A
+  molecules of up to 64 sites are summed whole.
 - When this system was first run, the reference solvent took 5124 s
   on the MI300A, of which 4461 s were "insertion of the solute": the
   centre of mass of the aggregate, a sum over its 19200 sites, was
