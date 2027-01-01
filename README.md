@@ -110,7 +110,10 @@ cmake --install build-serial
 
 Enable the Serial backend only on the host side. `erdst` uses one
 process per core, not threads; and with a threaded host backend
-Kokkos-FFT asks for the threaded FFTW libraries as well.
+Kokkos-FFT asks for the threaded FFTW libraries as well. This is also
+the Kokkos for runs with MPI on CPUs: Kokkos itself is not built with
+MPI, which comes in only when `erdst` is built (step 3; "On CPUs with
+MPI, from start to finish" below has all the commands in one place).
 
 `Kokkos_ARCH_NATIVE=ON` lets the compiler use every instruction of
 the processor of the machine Kokkos is built on (AVX2, AVX-512, fused
@@ -285,11 +288,80 @@ To check a build with MPI:
   configuration, and has one test more, `run_soln_processes`: the
   solution system with two processes and with one, which must give the
   same result. On a machine with one GPU the two processes share it.
+  Under a batch system the job needs two slots for this; with one,
+  the launcher refuses ("not enough slots") and these tests fail
+  before the program starts. On an MI300A set `HSA_XNACK=1` for
+  `ctest` as for a run.
 - `ldd build/erdst | grep mpi` shows the MPI library the program
   loads.
 
 A build with MPI and one without can be kept side by side, in two
 build directories with two installation directories.
+
+#### On CPUs with MPI, from start to finish
+
+The three steps for a CPU cluster, one process per core. Have the
+compiler, the MPI library the jobs will run with, and FFTW (single and
+double precision) in the environment first, for example through the
+modules of the cluster; `/path/to/fftw` is the directory FFTW is
+installed in.
+
+```
+# 1. Kokkos: the Serial backend, without MPI
+git clone https://github.com/kokkos/kokkos.git
+cd kokkos
+git checkout 5.3.1
+cmake -B build-serial \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=g++ \
+  -DKokkos_ENABLE_SERIAL=ON \
+  -DKokkos_ARCH_NATIVE=ON \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-serial
+cmake --build build-serial -j
+cmake --install build-serial
+cd ..
+
+# 2. Kokkos-FFT: with FFTW, without MPI
+git clone https://github.com/kokkos/kokkos-fft.git
+cd kokkos-fft
+git checkout v2.0.0
+cmake -B build-serial \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=g++ \
+  -DCMAKE_PREFIX_PATH=$HOME/opt/kokkos-serial \
+  -DFFTW_ROOT=/path/to/fftw \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/kokkos-fft-serial
+cmake --build build-serial -j
+cmake --install build-serial
+cd ..
+
+# 3. erdst: with MPI (from the top of this repository)
+cmake -S erdst -B build-cpu-mpi \
+  -DCMAKE_C_COMPILER=gcc \
+  -DCMAKE_CXX_COMPILER=g++ \
+  -DERMOD_ENABLE_MPI=ON \
+  -DCMAKE_PREFIX_PATH="$HOME/opt/kokkos-serial;$HOME/opt/kokkos-fft-serial" \
+  -DFFTW_ROOT=/path/to/fftw \
+  -DCMAKE_INSTALL_PREFIX=$HOME/opt/ermod-kokkos-cpu-mpi
+cmake --build build-cpu-mpi -j
+ctest --test-dir build-cpu-mpi --output-on-failure
+cmake --install build-cpu-mpi
+
+# a run with eight processes on eight cores
+mpirun -np 8 $HOME/opt/ermod-kokkos-cpu-mpi/bin/erdst
+```
+
+- Where the nodes of the cluster have another processor than the
+  machine of the build, put the option that names theirs in the place
+  of `Kokkos_ARCH_NATIVE=ON` (see step 1).
+- The configuration of step 3 must report `erdst: MPI ON`, and the
+  `mpirun` of the run must be the one of the MPI it found. When the
+  first line the program prints appears once per process and every
+  process runs the whole trajectory, it is the launcher of another
+  MPI: give the full path of the right one.
+- The Kokkos and the Kokkos-FFT of steps 1 and 2 also serve a build
+  for a single process (`-DERMOD_ENABLE_MPI=OFF`, another build
+  directory).
 
 ## Running
 
