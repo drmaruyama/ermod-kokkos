@@ -957,10 +957,12 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
 // memory per pair of a solute configuration and a solvent molecule (as
 // much again as the energies themselves, and half more), the second in
 // addition 12 bytes per listed site, a few hundred megabytes in that
-// example. Hence the list of sites is made only on request
-// (environment variable ERMOD_SITE_LIST), and never beyond site_limit()
-// listed sites in one call: a call with more is done with the list of
-// pairs alone.
+// example. The list of sites is made unless the environment variable
+// ERMOD_SITE_LIST is 0, and never beyond site_limit() listed sites in
+// one call: a call with more is done with the list of pairs alone. It
+// was first made on request only; on three devices (GeForce RTX 4080
+// SUPER, H100, MI300A) no run was slower with it, and those with a
+// solute of 34 or of 272 sites were 6 to 13 % faster.
 //
 // Sorting the solvent molecules into cells first, so that only the
 // cells near a solute configuration are looked at, was tried and
@@ -977,7 +979,7 @@ bool real_space_energy_one_thread(const ermod::PairParams& p, const PairLayout& 
 // with one thread for every site of the solute in a listed pair.
 // Negative: as the program decides, that is, for a device with many
 // threads, 3 when the listed pairs are few (short_pair_list) and
-// otherwise 1 or, with ERMOD_SITE_LIST set, 2; and the batches of a
+// otherwise 2 or, with ERMOD_SITE_LIST=0, 1; and the batches of a
 // single thread for Kokkos Serial. Other than negative for the tests
 // only; there 4 = the lists, with the choice of the program among
 // them.
@@ -1000,8 +1002,9 @@ std::int64_t& short_pair_list() {
 }
 bool site_list_wanted() {
   static const bool on = [] {
+    // made unless ERMOD_SITE_LIST is 0
     const char* env = std::getenv("ERMOD_SITE_LIST");
-    return env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+    return !(env != nullptr && env[0] == '0' && env[1] == '\0');
   }();
   return on;
 }

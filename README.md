@@ -488,10 +488,10 @@ devices by less than 0.001.
   the reference solvent (a million insertions) took 42.0 s with the
   fine mesh and 36.9 s with b, the difference being the accumulation
   and the correlation matrix. For the protein (two million
-  insertions, with `ERMOD_SITE_LIST`) it took 118 s with 2460 bins and
+  insertions) it took 118 s with 2460 bins and
   97 s with 885 on the same GPU, 25 s and 19 s against 17 s and 6 s
   for these two steps. On an AMD MI300A it took 83 s with 2460 bins
-  and 72 s with 885 (94 s and 86 s without `ERMOD_SITE_LIST`). pyslvfe
+  and 72 s with 885 (94 s and 86 s with `ERMOD_SITE_LIST=0`). pyslvfe
   takes 3 s with 1560 bins.
 - No solute with a net charge and no solvent with ions was part of the
   comparison. Where the mesh is in doubt, run the system with the fine
@@ -534,7 +534,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_TIMING` | set: at its end the program prints the wall-clock time of each phase of the calculation (reading, insertion, real space, reciprocal space, accumulation, output, ...); with several processes, the mean over the processes and the largest value among them |
 | `ERMOD_FAST_ERF` | set: on a CPU, a faster error function in real space, for production runs; the results differ in the last digits, and can be checked against a run without it (see below) |
 | `ERMOD_LIBM_ERF` | set: the error function of the C library, in real space on a CPU and in the self-energy of the solute on every device; slower (see below) |
-| `ERMOD_SITE_LIST` | set: on a GPU, the real-space part also lists the sites of the solute within reach of each solvent molecule; faster for a large solute, for more memory on the device; same results (see below) |
+| `ERMOD_SITE_LIST` | `0`: on a GPU, the real-space part does not list the sites of the solute within reach of each solvent molecule, which it does otherwise; the list is faster for a large solute and takes memory on the device; same results (see below) |
 | `ERMOD_READ_AHEAD` | `1` or `0`: a second thread reads the configurations of the trajectory ahead, or not. By default it does on a GPU and does not on a CPU (see "Reading ahead" below). Same results |
 | `ERMOD_CACHE_MB` | a number: on a GPU, with many insertions a configuration, the megabytes of grids that the kernels of the reciprocal-space part work on at a time (`0`: no limit). By default 60 on an NVIDIA GPU, where it was measured on one (GeForce RTX 4080 SUPER: the run of a million insertions into 3000 water molecules took 42 s in place of 67 s), and no limit elsewhere: on an AMD MI300A 60 was slower. See "A system with a larger grid" under "Performance" for both devices with grids of 72 x 72 x 72. Same results |
 | `ERMOD_HOST_ISA` | `generic`, `avx2` or `avx512`: the instructions the loops of the host side use, if the processor has them. By default the widest it has, named in the first line the program prints (`host loops: ...`). Same results with all three; for comparisons |
@@ -598,14 +598,14 @@ frames.
 
 On a GPU the real-space part first lists the pairs of a solute
 configuration and a solvent molecule that are within reach of each
-other, and then gives one thread to each listed pair. With
+other. It then lists, for every such pair, the sites of the solute
+within reach of the solvent molecule, and gives one thread to each
+listed site. The threads then all have the same amount of work, which
+is what a GPU does fastest. With
 
-    export ERMOD_SITE_LIST=1
+    export ERMOD_SITE_LIST=0
 
-it also lists, for every such pair, the sites of the solute within
-reach of the solvent molecule, and gives one thread to each listed
-site. The threads then all have the same amount of work, which is
-what a GPU does fastest.
+the second list is left out, and each listed pair gets a thread.
 
 - The results are the same, to the last digit: the variable can be
   set or not from one run to the next, and for the solution and the
@@ -626,9 +626,20 @@ what a GPU does fastest.
   The lines without a device are of an NVIDIA GPU. In the first line
   the energies themselves take 6.7 s with the list
   instead of 28.8 s, and making the list and adding up over it 13.5 s.
-  So it is worth setting for a large solute in the reference solvent
-  when the device has the memory to spare, and makes no difference
-  for a small one.
+  So it pays for a large solute in the reference solvent and makes no
+  difference for a small one. Whole runs of the reference solvent,
+  without / with the list, in seconds:
+
+  | Solute (sites) | MI300A | H100 |
+  |---|---|---|
+  | Trp-cage in water (272) | 92.2 / 80.1 | 131.7 / 116.5 |
+  | a molecule in a lipid membrane (34) | 53.8 / 49.2 | 70.9 / 66.8 |
+  | alanine at the slab of glycine (13) | 617.6 / 620.7 | 1340.8 / 1347.7 |
+  | water in the polymer (3) | 431.9 / 432.9 | 895.0 / 895.6 |
+
+  (The two devices with different energy meshes.) The list was made
+  on request (`ERMOD_SITE_LIST=1`) until these runs; it is left out
+  with `ERMOD_SITE_LIST=0`, for a device short of memory.
 - When few pairs are listed, as in a solution system with its one
   solute molecule, the program takes a third way by itself, whatever
   the variable says: one thread for every site of the solute in a
@@ -677,13 +688,13 @@ one GPU:
 | Run | GeForce RTX 4080 SUPER | AMD MI300A |
 |---|---|---|
 | solution | 11.5 s | 17 s |
-| reference solvent, 200 insertions a configuration, with `ERMOD_SITE_LIST` | 97 s | 72 s |
+| reference solvent, 200 insertions a configuration | 97 s | 72 s |
 
 The first three points are about the NVIDIA GPU. With the mesh of 2460
 bins of the paper on ERmod-OpenACC, which reports about 2450 s for
 this run of the reference solvent on the same kind of GPU (read off
-its Figure 5), the run takes 118 s, and 127 s without
-`ERMOD_SITE_LIST`.
+its Figure 5), the run takes 118 s, and 127 s with
+`ERMOD_SITE_LIST=0`.
 
 - Of the 11.5 s, 3.4 s go into what is made once per configuration
   for reciprocal space (Green's function for the cell of the
@@ -692,8 +703,8 @@ its Figure 5), the run takes 118 s, and 127 s without
   real-space part, 1.7 s into the self-energy of the solute (host),
   0.8 s into the histograms and 0.6 s into the start of Kokkos and
   CUDA, which is the same for a run of any length.
-- Of the 97 s, 24 s are the real-space part (33 s without
-  `ERMOD_SITE_LIST`; see "The list of sites on a GPU"), 20 s the
+- Of the 97 s, 24 s are the real-space part (33 s with
+  `ERMOD_SITE_LIST=0`; see "The list of sites on a GPU"), 20 s the
   reciprocal-space energies, 16 s the potential grids of the solute,
   17 s the histograms, 6 s the correlation matrix and 5 s the transfer
   of the energies to the host.
@@ -701,7 +712,7 @@ its Figure 5), the run takes 118 s, and 127 s without
   ahead"); read between the steps of the calculation they add 7.5 s
   to either run.
 - On the MI300A, of the 72 s, 20 s are the real-space part (34 s
-  without `ERMOD_SITE_LIST`), 15 s the potential grids of the solute,
+  with `ERMOD_SITE_LIST=0`), 15 s the potential grids of the solute,
   12 s the reciprocal-space energies, 12 s the histograms and 3 s the
   correlation matrix; the energies need not be brought to the host,
   which shares its memory with the device. In the solution run the

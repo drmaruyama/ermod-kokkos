@@ -144,10 +144,10 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     each listed pair gets a thread, so that threads next to each other
     have the same to do; 2.7 times faster with a solute of 272 sites.
     The values are the same.
-    Environment variable ERMOD_SITE_LIST: the sites of the solute
-    within reach are listed too, and each listed site gets a thread;
-    faster again (3.5 times), for 12 bytes of device memory per listed
-    site. The values are the same.
+    The sites of the solute within reach are listed too, and each
+    listed site gets a thread; faster again (3.5 times), for 12 bytes
+    of device memory per listed site. The values are the same.
+    ERMOD_SITE_LIST=0 leaves this second list out.
     * Accumulation, reference solvent: the kernel that finds the bins
     of the energies also counts the molecules in every bin of every
     solute configuration, and gives the last bin of a species to a

@@ -22,6 +22,7 @@
 #include <Kokkos_Core.hpp>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
@@ -536,7 +537,8 @@ int main(int argc, char** argv) {
           // the list (3: the call is then done with the list of pairs),
           // and the listed pairs with a thread per site of the solute
           // (4), which the program takes by itself when the listed
-          // pairs are few (5) and not when they are many (6).
+          // pairs are few (5) and not when they are many (6: the
+          // sites are then listed, unless ERMOD_SITE_LIST is 0).
           // Same bits as with every pair looked at; the lists must
           // hold the pairs the kernel does not leave out, and sites
           // only where they are asked for and fit.
@@ -576,10 +578,14 @@ int main(int argc, char** argv) {
               ermod_realcal_set_site_limit(0);
               ermod_realcal_set_short_pair_list(0);
               if (way >= 1 && ermod_realcal_listed() != expect) ++list_wrong;
-              if ((way == 1 || way >= 3) && ermod_realcal_listed_sites() != 0) ++list_wrong;
+              const char* site_list = std::getenv("ERMOD_SITE_LIST");
+              const bool sites_by_choice = !(site_list != nullptr && site_list[0] == '0' && site_list[1] == '\0');
+              const bool no_sites = (way == 1 || (way >= 3 && way <= 5) || (way == 6 && !sites_by_choice));
+              if (no_sites && ermod_realcal_listed_sites() != 0) ++list_wrong;
               if (expect > 0) {
                 const int did = ermod_realcal_last_way();
-                const int should = (way == 2) ? 2 : (way == 4 || way == 5) ? 3 : 1;
+                const int should =
+                    (way == 2 || (way == 6 && sites_by_choice)) ? 2 : (way == 4 || way == 5) ? 3 : 1;
                 if (way >= 1 && did != should) ++list_wrong;
               }
               if (way == 2) {

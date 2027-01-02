@@ -46,7 +46,7 @@ many threads.
 
 | Step | Single thread | Many threads |
 |---|---|---|
-| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then one thread per listed pair; with `ERMOD_SITE_LIST`, the sites within reach listed too and one thread per listed site; with few listed pairs (a solution system), one thread per site of the solute in a listed pair |
+| Real-space energies (`kokkos/realcal.cpp`) | `real_space_energy_one_thread`: batches of pairs in loops over plain arrays, molecules and sites within reach picked several at a time | `real_space_energy_listed`: the pairs of molecules within reach put into a list, then the sites within reach listed too and one thread per listed site (with `ERMOD_SITE_LIST=0`, one thread per listed pair); with few listed pairs (a solution system), one thread per site of the solute in a listed pair |
 | Potential grids of the solute (`kokkos/recpcal.cpp`, `reciprocal.cpp`) | one by one, the charges spread by a plain loop | all those of a block together, the charges spread by one thread per row of a grid |
 | Reciprocal-space energies (`kokkos/recpcal.cpp`) | `gather_energy_serial`: 32 solute configurations side by side, molecules in the order of the grid | `gather_energy_woven`: the grids of 16 configurations woven into one array, one thread per molecule and 16 configurations (fewer than 16: the kernel, one thread per molecule and configuration) |
 | Correlation matrix (`kokkos/engproc.cpp`) | by whole columns | by blocks of rows: one thread per column and 16 rows, from a table of the molecules in every occupied bin of every configuration |
@@ -236,8 +236,9 @@ tests, 26 with MPI.
 - `run_<system>_device_paths` : the same runs with the environment
   variable `ERMOD_DEVICE_PATHS=1`, that is with the forms meant for a
   device with many threads (see "Two forms of a step").
-- `run_soln_site_list`, `run_refs_site_list` : the same again with
-  `ERMOD_SITE_LIST=1` in addition.
+- `run_soln_pair_list`, `run_refs_pair_list` : the same again with
+  `ERMOD_SITE_LIST=0` in addition, that is without the list of sites
+  that the runs above make in real space.
 
 The kernel tests also compare the two forms of a step, and the ways a
 form can be compiled (several pairs at once or one by one), bit for
