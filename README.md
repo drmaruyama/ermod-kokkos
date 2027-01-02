@@ -536,7 +536,7 @@ All are optional. "Set" means set to anything but `0`.
 | `ERMOD_LIBM_ERF` | set: the error function of the C library, in real space on a CPU and in the self-energy of the solute on every device; slower (see below) |
 | `ERMOD_SITE_LIST` | `0`: on a GPU, the real-space part does not list the sites of the solute within reach of each solvent molecule, which it does otherwise; the list is faster for a large solute and takes memory on the device; same results (see below) |
 | `ERMOD_READ_AHEAD` | `1` or `0`: a second thread reads the configurations of the trajectory ahead, or not. By default it does on a GPU and does not on a CPU (see "Reading ahead" below). Same results |
-| `ERMOD_CACHE_MB` | a number: on a GPU, with many insertions a configuration, the megabytes of grids that the kernels of the reciprocal-space part work on at a time (`0`: no limit). By default 60 on an NVIDIA GPU, where it was measured on one (GeForce RTX 4080 SUPER: the run of a million insertions into 3000 water molecules took 42 s in place of 67 s), and no limit elsewhere: on an AMD MI300A 60 was slower. See "A system with a larger grid" under "Performance" for both devices with grids of 72 x 72 x 72. Same results |
+| `ERMOD_CACHE_MB` | a number: on a GPU, with many insertions a configuration, the megabytes of grids that the kernels of the reciprocal-space part work on at a time (`0`: no limit). Unset: no limit with Kokkos HIP (on an AMD MI300A 60 was slower); with Kokkos CUDA 60, and a run of the reference solvent with 16 insertions a configuration or more does its first eight configurations with 60 and with no limit in turn and goes on with the faster, since a GeForce RTX 4080 SUPER wants 60 and an H100 no limit. `tune`: that trial on any device. With `ERMOD_GRID_TIMING` a line tells what the trial found. See "A system with a larger grid" under "Performance". Same results |
 | `ERMOD_HOST_ISA` | `generic`, `avx2` or `avx512`: the instructions the loops of the host side use, if the processor has them. By default the widest it has, named in the first line the program prints (`host loops: ...`). Same results with all three; for comparisons |
 | `ERMOD_LONG_MOLECULE`, `ERMOD_PIECE_SITES` | numbers: on a GPU, with 16 insertions a configuration or more, a solvent molecule of more than the first number of sites has its reciprocal-space energy summed in pieces of the second number of sites, each by a thread of its own, and the pieces are added in order. Without them: more than 4 sites in pieces of 2 with Kokkos CUDA, where short threads are faster, more than 64 sites in pieces of 16 with Kokkos HIP. `ERMOD_LONG_MOLECULE=0`: no molecule is summed in pieces. The last digits of the energy of such a molecule depend on the two numbers |
 | `ERMOD_DEBUG` | set: the terms of the self-energy of every insertion are printed to standard error |
@@ -766,9 +766,17 @@ configurations, 78 s, and is given a hundredfold.)
   the sums of the energies with Kokkos CUDA, for which see below; the
   MI300A with 120 also before the work arrays kept their room, which
   cost it some 380 s.)
-  The defaults, 60 with Kokkos CUDA and no limit with Kokkos HIP, are
-  the best of each column for both grids measured, 48 x 48 x 48 and
-  72 x 72 x 72.
+  60 on the RTX 4080 SUPER and no limit on the MI300A are the best of
+  each column for both grids measured, 48 x 48 x 48 and 72 x 72 x 72.
+- Another NVIDIA GPU, an H100, wants no limit, like the MI300A: the
+  potential grids of the solute and the reciprocal-space energies
+  together take 89 s with 60 and 64 s without a limit for a tenth of
+  this run (RTX 4080 SUPER: 73 s and 109 s), and 735 s and 495 s for
+  the polymer below (RTX 4080 SUPER, a tenth of the run: 66 s and
+  148 s). With Kokkos CUDA the program therefore tries both on the
+  first eight configurations of a run of the reference solvent, three
+  of them timed for each, and goes on with the faster; the results do
+  not depend on the limit. Setting `ERMOD_CACHE_MB` fixes it.
 - With Kokkos CUDA the reciprocal-space energy of a molecule of more
   than 4 sites, here glycine, is summed in pieces of 2 sites, each by
   a thread of its own (`ERMOD_LONG_MOLECULE`, `ERMOD_PIECE_SITES`):

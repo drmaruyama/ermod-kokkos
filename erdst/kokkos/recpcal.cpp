@@ -562,20 +562,47 @@ bool grid_timing();
 // place of 14.4 s for 10000 configurations), and left the energies as
 // they were: there every batch has a cost of its own that outweighs
 // what the cache gains.
-double gather_megabytes() {
-  static const double mb = [] {
+//
+// Two NVIDIA GPUs want opposite values. Reference solvent, seconds for
+// the potential grids of the solute and the reciprocal-space energies
+// with 60 / without a limit:
+//   GeForce RTX 4080 SUPER  slab 72.8 / 108.7 (a tenth of the run)
+//                           polymer 66.3 / 148.1 (a tenth)
+//   H100                    slab 89.1 / 64.2 (a tenth)
+//                           polymer 735 / 495
+// So with Kokkos CUDA, unless the variable is set, a run of the
+// reference solvent tries both on its first configurations and goes on
+// with the faster (kokkos/reciprocal.cpp, CacheTrial). The values do
+// not depend on the limit. ERMOD_CACHE_MB=tune asks for the trial on
+// any device.
+struct CacheLimit {
+  double megabytes = 0;
+  bool trial = false;
+};
+CacheLimit& cache_limit() {
+  static CacheLimit limit = [] {
+    CacheLimit l;
 #if defined(KOKKOS_ENABLE_CUDA)
-    const double by_default = std::is_same_v<ermod::ExecSpace, Kokkos::Cuda> ? 60.0 : 0.0;
+    const bool cuda = std::is_same_v<ermod::ExecSpace, Kokkos::Cuda>;
 #else
-    const double by_default = 0.0;
+    const bool cuda = false;
 #endif
+    l.megabytes = cuda ? 60.0 : 0.0;
+    l.trial = cuda;
     const char* env = std::getenv("ERMOD_CACHE_MB");
-    if (env == nullptr || env[0] == '\0') return by_default;
+    if (env == nullptr || env[0] == '\0') return l;
+    if (std::strcmp(env, "tune") == 0) {
+      l.trial = true;
+      return l;
+    }
     const double v = std::atof(env);
-    return v > 0 ? v : 0.0;
+    l.megabytes = v > 0 ? v : 0.0;
+    l.trial = false;
+    return l;
   }();
-  return mb;
+  return limit;
 }
+double gather_megabytes() { return cache_limit().megabytes; }
 int gather_blocks_per_kernel(const int nblock, const std::size_t block_bytes) {
   const double mb = gather_megabytes();
   if (mb <= 0 || nblock <= 1) return nblock;
@@ -1138,6 +1165,10 @@ void ermod_recpcal_set_long_molecule_pieces(int threshold, int piece) {
 // ERMOD_CACHE_MB: the megabytes the kernels of a step should stay
 // within (0: no limit)
 double ermod_recpcal_cache_megabytes() { return gather_megabytes(); }
+// whether the run is to try the limits itself (see cache_limit), and
+// the limit from now on (for that trial and for the tests)
+int ermod_recpcal_cache_trial() { return cache_limit().trial ? 1 : 0; }
+void ermod_recpcal_set_cache_megabytes(double megabytes) { cache_limit().megabytes = megabytes > 0 ? megabytes : 0.0; }
 void ermod_recpcal_grid_time(int step, double seconds) {
   if (step == 0) grid_times().seconds[GridTimes::clear] += seconds;
   if (step == 1) grid_times().seconds[GridTimes::splines] += seconds;

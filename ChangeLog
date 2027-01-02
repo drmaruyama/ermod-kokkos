@@ -88,6 +88,11 @@ ERmod 1.0.0 (ermod-gpu). The points below are relative to that version.
     9636 s to 432 s). The last digits of the energies of such
     molecules differ from before; nothing changes for water.
     ERMOD_LONG_MOLECULE and ERMOD_PIECE_SITES set the two numbers.
+    * ERMOD_CACHE_MB with Kokkos CUDA, unless set: a run of the
+    reference solvent does its first eight configurations with 60 and
+    with no limit in turn and goes on with the faster. A GeForce RTX
+    4080 SUPER wants 60 and an H100 no limit, by a factor of 1.4 to 2
+    either way. The results are the same.
     * The work arrays for the potential grids of the solute keep the
     room of the largest batch. Where the insertions of a configuration
     do not divide evenly into batches they were allocated twice per

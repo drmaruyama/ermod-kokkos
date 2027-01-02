@@ -32,6 +32,7 @@
 #include "ermod_kokkos.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstddef>
 #include <memory>
@@ -51,6 +52,8 @@ void ermod_recpcal_clear_grids(int ms1, int ms2, int ms3, int maxdst, ermod::rea
 int ermod_recpcal_solute_grid_clears();
 int ermod_recpcal_grid_timing();
 double ermod_recpcal_cache_megabytes();
+int ermod_recpcal_cache_trial();
+void ermod_recpcal_set_cache_megabytes(double megabytes);
 void ermod_recpcal_self_energies_begin(int ms3, int total);
 void ermod_recpcal_self_energies_end(int ms3, int total, ermod::real_t* self_energy_host);
 void ermod_recpcal_grid_time(int step, double seconds);
@@ -107,6 +110,74 @@ bool solute_grids_together() {
   if (solute_grids_mode() >= 0) return solute_grids_mode() != 0;
   return ermod::many_thread_paths();
 }
+
+// The trial of ERMOD_CACHE_MB (kokkos/recpcal.cpp, cache_limit): the
+// first configurations of a run with 16 insertions or more are done
+// with each of the two limits in turn, one configuration to let the
+// work arrays take their size and three that are timed, and the run
+// goes on with the limit that took less for the potential grids of the
+// solute and the reciprocal-space energies together. The device is
+// waited for before and after each of the two steps while the trial
+// lasts. The values are the same with either limit.
+struct CacheTrial {
+  static constexpr int candidates = 2, warm = 1, timed = 3;
+  const double megabytes[candidates] = {60.0, 0.0};
+  double seconds[candidates] = {0.0, 0.0};
+  int configuration = 0;  // of the trial
+  bool over = false;
+  bool now = false;       // this configuration belongs to the trial
+
+  void begin_configuration(const int maxdst) {
+    now = false;
+    if (over) return;
+    if (ermod_recpcal_cache_trial() == 0) {
+      over = true;
+      return;
+    }
+    if (maxdst < 16) return;
+    now = true;
+    ermod_recpcal_set_cache_megabytes(megabytes[configuration / (warm + timed)]);
+  }
+  void add(const double s) {
+    if (now && configuration % (warm + timed) >= warm) seconds[configuration / (warm + timed)] += s;
+  }
+  void end_configuration() {
+    if (!now) return;
+    now = false;
+    if (++configuration < candidates * (warm + timed)) return;
+    over = true;
+    int best = 0;
+    for (int c = 1; c < candidates; ++c)
+      if (seconds[c] < seconds[best]) best = c;
+    ermod_recpcal_set_cache_megabytes(megabytes[best]);
+    if (ermod_recpcal_grid_timing() != 0)
+      std::fprintf(stderr,
+                   "ERMOD_CACHE_MB: %d configurations took %.3f s with %g and %.3f s with %g (no limit); the run "
+                   "goes on with %g\n",
+                   timed, seconds[0], megabytes[0], seconds[1], megabytes[1], megabytes[best]);
+  }
+};
+CacheTrial& cache_trial() {
+  static CacheTrial t;
+  return t;
+}
+// one of the two steps of a configuration of the trial
+struct CacheTrialStep {
+  Kokkos::Timer timer;
+  const bool on;
+  CacheTrialStep() : on(cache_trial().now) {
+    if (on) {
+      Kokkos::fence("ermod::reciprocal::cache_trial");
+      timer.reset();
+    }
+  }
+  ~CacheTrialStep() {
+    if (on) {
+      Kokkos::fence("ermod::reciprocal::cache_trial");
+      cache_trial().add(timer.seconds());
+    }
+  }
+};
 
 class Reciprocal {
  public:
@@ -251,6 +322,10 @@ class Reciprocal {
     grdval_.resize(static_cast<std::size_t>(3) * stmax);
 
     const bool together = solute_grids_together();
+    // the reference solvent with many insertions: the trial of
+    // ERMOD_CACHE_MB, while it lasts
+    if (together && sltlist == nullptr) cache_trial().begin_configuration(maxdst);
+    const CacheTrialStep trial_step;
     const bool timing = together && ermod_recpcal_grid_timing() != 0;  // ERMOD_GRID_TIMING
     Kokkos::Timer timer;
     if (together || ermod_recpcal_solute_grid_clears() == 0)
@@ -345,6 +420,11 @@ class Reciprocal {
       }
     }
     ermod_recpcal_long_molecules(static_cast<int>(long_places_.size()), long_places_.data(), most_sites);
+    // the second step of a configuration of the trial of ERMOD_CACHE_MB
+    struct TrialEnd {
+      ~TrialEnd() { cache_trial().end_configuration(); }
+    } trial_end;
+    const CacheTrialStep trial_step;
     if (tagpt_host)
       ermod_recpcal_energy_soln(order_, ms_[0], ms_[1], ms_[2], maxdst, slvmax, nummol_, numatm,
                                 nsplsite_, sltlist_dev, tagpt_dev, mol_begin_index_dev,

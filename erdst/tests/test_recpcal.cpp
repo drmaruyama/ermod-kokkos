@@ -65,6 +65,8 @@ void ermod_recpcal_energy_refs(int splodr, int ms1, int ms2, int ms3, int maxdst
 void ermod_recpcal_set_gather(int method);
 void ermod_recpcal_long_molecules(int count, const int* places, int most_sites);
 void ermod_recpcal_set_long_molecule_pieces(int threshold, int piece);
+double ermod_recpcal_cache_megabytes();
+void ermod_recpcal_set_cache_megabytes(double megabytes);
 void ermod_recpcal_set_spread(int method);
 }
 
@@ -386,6 +388,7 @@ int main(int argc, char** argv) {
       int cases = 0, differ = 0, kernel_differs = 0;
       int woven_cases = 0, woven_differ = 0, woven_wrong = 0;
       int long_cases = 0, long_one_piece_differ = 0, long_wrong = 0, long_same = 0;
+      int limit_cases = 0, limit_differ = 0;
       for (int shape = 0; shape < 2; ++shape) {
         const int splodr = (shape == 0) ? 4 : 5;
         const int ms1 = (shape == 0) ? 11 : 9, ms2 = (shape == 0) ? 9 : 14, ms3 = (shape == 0) ? 13 : 10;
@@ -463,6 +466,34 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // The limit of ERMOD_CACHE_MB changed between two calls, as
+            // the trial of a run changes it: one block of slots per
+            // kernel, then all of them again. The same bits.
+            if (maxdst >= 16) {
+              const double before = ermod_recpcal_cache_megabytes();
+              for (int step = 0; step < 2; ++step) {
+                std::vector<R> uv(start.begin(), start.begin() + static_cast<std::ptrdiff_t>(count));
+                auto d_uv = to_device("uvengy", uv);
+                ermod_recpcal_set_gather(4);
+                ermod_recpcal_set_cache_megabytes(step == 0 ? 1e-9 : 0.0);
+                if (refs)
+                  ermod_recpcal_energy_refs(splodr, ms1, ms2, ms3, maxdst, nummol, nummol, numatm, nsplsite,
+                                            d_mbi.data(), d_numsite.data(), d_slvtag.data(), d_charge.data(),
+                                            d_splslv.data(), d_grdslv.data(), d_cnvslt.data(), d_uv.data());
+                else
+                  ermod_recpcal_energy_soln(splodr, ms1, ms2, ms3, maxdst, slvmax, nummol, numatm, nsplsite,
+                                            d_sltlist.data(), d_tagpt.data(), d_mbi.data(), d_numsite.data(),
+                                            d_slvtag.data(), d_charge.data(), d_splslv.data(), d_grdslv.data(),
+                                            d_cnvslt.data(), d_uv.data());
+                ermod_recpcal_set_gather(0);
+                std::vector<R> limited(count);
+                Kokkos::deep_copy(ermod::FortranView<R*>(limited.data(), count), d_uv);
+                ++limit_cases;
+                if (std::memcmp(limited.data(), result[4].data(), count * sizeof(R)) != 0) ++limit_differ;
+              }
+              ermod_recpcal_set_cache_megabytes(before);
+            }
+
             // Long molecules in pieces, with the slots woven. Here a
             // molecule of three sites counts as long (more than two).
             // In one piece (pieces of four sites) its energy has the
@@ -521,6 +552,9 @@ int main(int argc, char** argv) {
                   long_cases, long_one_piece_differ, long_wrong, long_same,
                   long_cases > 0 && long_one_piece_differ == 0 && long_wrong == 0 ? "ok" : "FAIL");
       if (long_cases == 0 || long_one_piece_differ != 0 || long_wrong != 0) ++nfail;
+      std::printf("energies with the limit of ERMOD_CACHE_MB changed between calls, %d cases: bits differ in %d  %s\n",
+                  limit_cases, limit_differ, limit_cases > 0 && limit_differ == 0 ? "ok" : "FAIL");
+      if (limit_cases == 0 || limit_differ != 0) ++nfail;
     }
 
     // plans and scratch arrays hold device memory
